@@ -66,7 +66,8 @@ def build_context(trace: Trace, t_end: float, lookback_s: float = 300.0, include
     typed = sum(e["duration"] for e in inp if e["data"].get("presses", 0) > 0)
     active = [e for e in inp if any(e["data"].get(k, 0) for k in ("presses", "clicks", "scrollX", "scrollY"))]
     if covered > 0:
-        ago = t_end - max(e["t"] + e["duration"] for e in active) if active else None
+        ago = max(0.0, t_end - max(e["t"] + e["duration"] for e in active)) if active else None   # input in the
+        # bucket that ends after t_end (still open when the summary is taken) counts as "now", not a negative time
         lines.append(f"Input: keys pressed during {100 * typed / covered:.0f}% of the time; "
                      + (f"last input {ago:.0f}s ago." if ago is not None else "no input at all."))
     else:

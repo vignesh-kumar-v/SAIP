@@ -38,7 +38,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from . import prompts
-from .calibration import auroc, calibrate, ece, fit_temperature
+from .calibration import apply, auroc, ece, fit_calibration
 from .client import LLMError, OpenAIChatClient
 from .compare import EPS, RATIOS, metrics
 from .confidence import probe
@@ -123,8 +123,14 @@ def done_ids(out: Path) -> set:
     return {json.loads(x)["id"] for x in out.read_text(encoding="utf-8").splitlines() if x.strip()}
 
 
-def run(client, items: list[dict], out: Path, progress=print) -> int:
+def run(client, items: list[dict], out: Path, progress=print, prompt: str = "default") -> int:
     """Ask both questions for every item not yet in `out`, appending one row per item. Returns how many were new."""
+    if out.is_file():
+        other = {json.loads(x).get("prompt", "default") for x in out.read_text(encoding="utf-8").splitlines()
+                 if x.strip()} - {prompt}
+        if other:
+            raise ValueError(f"{out} holds answers to the '{', '.join(sorted(other))}' prompt, not '{prompt}': "
+                             "use another --out")
     skip = done_ids(out)
     todo = [it for it in items if it["id"] not in skip]
     if skip:
@@ -132,10 +138,10 @@ def run(client, items: list[dict], out: Path, progress=print) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("a", encoding="utf-8") as f:
         for n, it in enumerate(todo, 1):
-            p_need = probe(client, prompts.need_messages(it["context"]))
-            p_accept = probe(client, prompts.accept_messages(it["context"]))
+            p_need = probe(client, prompts.need_messages(it["context"], prompt))
+            p_accept = probe(client, prompts.accept_messages(it["context"], prompt))
             row = {k: it[k] for k in ("set", "id", "group", "origin", "category", "label")}
-            row.update(p_need_raw=p_need, p_accept_raw=p_accept)
+            row.update(p_need_raw=p_need, p_accept_raw=p_accept, prompt=prompt)
             f.write(json.dumps(row) + "\n")
             f.flush()
             if n % 25 == 0 or n == len(todo):
@@ -144,22 +150,21 @@ def run(client, items: list[dict], out: Path, progress=print) -> int:
 
 
 # ---------------------------------------------------------------------------------------------------- report
-def cross_fitted(rows: list[dict]) -> tuple[np.ndarray, np.ndarray, list[dict]]:
-    """Calibrated p_need and p_accept, each group scored with temperatures fitted on all the other groups."""
+def cross_fitted(rows: list[dict], method: str = "temperature") -> tuple[np.ndarray, np.ndarray, list[dict]]:
+    """Calibrated p_need and p_accept, each group scored with a calibration fitted on all the other groups."""
     groups = sorted({r["group"] for r in rows})
     need, accept, temps = np.zeros(len(rows)), np.zeros(len(rows)), []
     for g in groups:
         train = [r for r in rows if r["group"] != g]
         y = [r["label"] for r in train]
         try:
-            t = {"need": fit_temperature([r["p_need_raw"] for r in train], y),
-                 "accept": fit_temperature([r["p_accept_raw"] for r in train], y)}
+            t = fit_calibration([r["p_need_raw"] for r in train], [r["p_accept_raw"] for r in train], y, method)
         except ValueError:                           # the other groups hold only one kind of label: leave as is
             t = {"need": 1.0, "accept": 1.0}
         temps.append(t)
         for i, r in enumerate(rows):
             if r["group"] == g:
-                need[i], accept[i] = calibrate(r["p_need_raw"], t["need"]), calibrate(r["p_accept_raw"], t["accept"])
+                need[i], accept[i] = apply(r["p_need_raw"], t, "need"), apply(r["p_accept_raw"], t, "accept")
     return need, accept, temps
 
 
@@ -190,22 +195,26 @@ def _table(rows: list[tuple[str, dict]]) -> list[str]:
     return out
 
 
-def report_set(rows: list[dict], g: GateParams, n_boot: int) -> list[str]:
+def report_set(rows: list[dict], g: GateParams, n_boot: int, method: str = "temperature") -> list[str]:
     y = np.array([r["label"] for r in rows], dtype=bool)
     pn = np.array([r["p_need_raw"] for r in rows])
     pa = np.array([r["p_accept_raw"] for r in rows])
     groups = np.array([r["group"] for r in rows])
-    need, accept, temps = cross_fitted(rows)
+    need, accept, temps = cross_fitted(rows, method)
     tn = [t["need"] for t in temps]
     ta = [t["accept"] for t in temps]
+    bn = [t.get("need_bias", 0.0) for t in temps]
+    ba = [t.get("accept_bias", 0.0) for t in temps]
     lines = [f"moments: {len(rows)}   labelled positive: {y.sum()} ({y.mean():.1%})   groups: {len(np.unique(groups))}",
              "",
              "ranking (AUROC against the label; 0.5 = chance):",
              f"  p_need     {auroc(pn, y):.3f}",
              f"  p_accept   {auroc(pa, y):.3f}",
              "",
-             f"calibration, fitted leave-one-group-out: T_need {min(tn):.2f} to {max(tn):.2f}, "
-             f"T_accept {min(ta):.2f} to {max(ta):.2f}",
+             f"calibration ({method}), fitted leave-one-group-out: T_need {min(tn):.2f} to {max(tn):.2f}, "
+             f"T_accept {min(ta):.2f} to {max(ta):.2f}"
+             + (f", b_need {min(bn):+.2f} to {max(bn):+.2f}, b_accept {min(ba):+.2f} to {max(ba):+.2f}"
+                if method == "platt" else ""),
              f"  p_need     ECE raw {ece(pn, y):.3f}   calibrated {ece(need, y):.3f}",
              f"  p_accept   ECE raw {ece(pa, y):.3f}   calibrated {ece(accept, y):.3f}",
              "",
@@ -235,15 +244,18 @@ def report_set(rows: list[dict], g: GateParams, n_boot: int) -> list[str]:
     return lines
 
 
-def report(rows: list[dict], g: GateParams, n_boot: int = 2000) -> str:
+def report(rows: list[dict], g: GateParams, n_boot: int = 2000, method: str = "temperature") -> str:
     if not rows:
         return "No rows: run `python -m llm.proactivebench run --pa PATH --out FILE` first."
-    lines = []
+    used = sorted({r.get("prompt", "default") for r in rows})
+    lines = [f"prompt: {', '.join(used)}"]
+    if len(used) > 1:
+        lines.append("WARNING: these rows mix answers to different prompts; keep one prompt per file.")
     for name, title in (("sessions", "Recorded sessions (dataset/test_data), label = task_status"),
                         ("reward", "Reward-model test set, label = help_needed (three annotators)")):
         part = [r for r in rows if r["set"] == name]
         if part:
-            lines += ["", "=" * 96, title, "=" * 96] + report_set(part, g, n_boot)
+            lines += ["", "=" * 96, title, "=" * 96] + report_set(part, g, n_boot, method)
     lines += ["",
               "The gate is PRISM's fixed-cost gate: event sentences carry no stuck score, so SAIP's state-aware costs",
               "cannot apply. False-Alarm = FP / (TP + FP), ProactiveBench's definition. Labels are ProactiveBench's",
@@ -267,10 +279,15 @@ def main(argv=None) -> int:
     r.add_argument("--out", default="pb_rows.jsonl")
     r.add_argument("--mock", action="store_true", help="a stand-in model: checks the plumbing, says nothing")
     r.add_argument("--config", help="path to private.toml")
+    r.add_argument("--prompt", choices=prompts.VARIANTS, help="prompt set (default: [llm] prompt in private.toml)")
+    r.add_argument("--method", choices=["temperature", "platt"], default="temperature",
+                   help="calibration for the report at the end")
     p = sub.add_parser("report", help="score stored rows (no model needed)")
     p.add_argument("rows")
     p.add_argument("--config", help="path to private.toml (for the gate's costs)")
     p.add_argument("--bootstrap", type=int, default=2000, help="resamples for the F1 interval (0 to skip)")
+    p.add_argument("--method", choices=["temperature", "platt"], default="temperature",
+                   help="calibration: temperature (scale only) or platt (scale and shift)")
     a = ap.parse_args(argv)
     if a.cmd == "report":
         try:
@@ -278,7 +295,7 @@ def main(argv=None) -> int:
         except OSError as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
-        print(report(rows, load_settings(a.config).gate, a.bootstrap))
+        print(report(rows, load_settings(a.config).gate, a.bootstrap, a.method))
         return 0
     try:
         items = load_items(Path(a.pa), a.set)
@@ -295,14 +312,18 @@ def main(argv=None) -> int:
         except ValueError as e:
             print(f"error: {e}\n(use --mock to run the pipeline without a model)", file=sys.stderr)
             return 2
-    print(f"{note}\n{len(items)} moments, 2 model calls each")
+    prompt = a.prompt or settings.llm.prompt
+    print(f"{note}   prompt: {prompt}\n{len(items)} moments, 2 model calls each")
     try:
-        run(client, items, Path(a.out))
+        run(client, items, Path(a.out), prompt=prompt)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     except LLMError as e:
         print(f"error: {e}\nThe answers so far are saved; run the same command again to continue.", file=sys.stderr)
         return 1
     print()
-    print(report(load_rows(a.out), settings.gate, 2000))
+    print(report(load_rows(a.out), settings.gate, 2000, a.method))
     return 0
 
 

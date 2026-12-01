@@ -40,6 +40,7 @@ class LLMConfig:
     sample_temperature: float = 0.7
     lookback_s: float = 300.0            # how much recent activity the model is shown
     include_titles: bool = False         # window titles stay on this machine unless you opt in
+    prompt: str = "default"              # "default", or "stuck": describes the signs of being stuck (llm/prompts.py)
     private_apps: tuple = DEFAULT_PRIVATE_APPS
     read_screen: bool = False            # read the focused text when an offer is written
     screen_chars: int = 1200             # how much of it the model is shown

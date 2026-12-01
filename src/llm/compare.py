@@ -28,7 +28,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .calibration import calibrate, load_temperatures
+from .calibration import apply, auroc, describe, load_temperatures
 from .config import GateParams, load_settings, user_config_dir
 from .gate import SPEAK, decide
 
@@ -44,21 +44,23 @@ def load_rows(path: str | Path) -> list[dict]:
 class Ticks:
     """The stored ticks as arrays: label, stuck score, trigger, calibrated probabilities, and the day each is from."""
 
-    def __init__(self, rows: list[dict], temps: dict, saip_temps: dict | None = None):
+    def __init__(self, rows: list[dict], temps: dict, saip_temps: dict | None = None, trigger_scale: float = 1.0):
         self.n = len(rows)
         self.stuck = np.array([r["state"] == "stuck" for r in rows], dtype=bool)
         self.flow = np.array([r["state"] == "flow" for r in rows], dtype=bool)
         self.s = np.array([r["stuck_score"] for r in rows], dtype=float)
         self.theta = np.array([r.get("theta", 0.0) for r in rows], dtype=float)
-        self.p_need = np.array([calibrate(r["p_need_raw"], temps["need"]) for r in rows], dtype=float)
-        self.p_accept = np.array([calibrate(r["p_accept_raw"], temps["accept"]) for r in rows], dtype=float)
+        self.p_need = np.array([apply(r["p_need_raw"], temps, "need") for r in rows], dtype=float)
+        self.p_accept = np.array([apply(r["p_accept_raw"], temps, "accept") for r in rows], dtype=float)
         # SAIP only asks the model about ticks past its trigger, so in use its calibration is fitted on those ticks
         # (replay without --all-ticks). Each system is scored with the calibration fitted on what it sees.
         st = saip_temps or temps
         self.saip_temps = st
-        self.p_need_saip = np.array([calibrate(r["p_need_raw"], st["need"]) for r in rows], dtype=float)
-        self.p_accept_saip = np.array([calibrate(r["p_accept_raw"], st["accept"]) for r in rows], dtype=float)
-        self.triggered = self.s >= self.theta
+        self.p_need_saip = np.array([apply(r["p_need_raw"], st, "need") for r in rows], dtype=float)
+        self.p_accept_saip = np.array([apply(r["p_accept_raw"], st, "accept") for r in rows], dtype=float)
+        self.p_need_raw = np.array([r["p_need_raw"] for r in rows], dtype=float)
+        self.trigger_scale = trigger_scale
+        self.triggered = self.s >= self.theta * trigger_scale        # < 1 lowers the trigger: more ticks reach the model
         self.day = np.array([f'{r["user"]}:{int(r["t"] // 86400)}' for r in rows])     # resampling unit
 
     @property
@@ -136,15 +138,23 @@ def _table(rows: list[tuple[str, dict]]) -> list[str]:
     return out
 
 
-def report(rows: list[dict], g: GateParams, temps: dict, n_boot: int = 2000, saip_temps: dict | None = None) -> str:
+def report(rows: list[dict], g: GateParams, temps: dict, n_boot: int = 2000, saip_temps: dict | None = None,
+           trigger_scale: float = 1.0) -> str:
     if not rows:
         return "No rows: run `python -m llm replay --all-ticks --out rows.jsonl` first."
-    t = Ticks(rows, temps, saip_temps)
+    t = Ticks(rows, temps, saip_temps, trigger_scale)
+    prompts_used = sorted({r.get("prompt", "default") + (" + titles" if r.get("titles") else "") for r in rows})
     lines = [f"ticks: {t.n}   stuck: {t.stuck.mean():.1%}   flow: {t.flow.mean():.1%}   "
              f"above the classifier's trigger: {t.triggered.mean():.1%}   user-days: {len(np.unique(t.day))}",
-             f"calibration, every tick: T_need = {temps['need']:.2f}, T_accept = {temps['accept']:.2f}   "
-             f"behind the trigger: T_need = {t.saip_temps['need']:.2f}, T_accept = {t.saip_temps['accept']:.2f}",
+             f"prompt: {', '.join(prompts_used)}   trigger: {trigger_scale:g} x the classifier's threshold",
+             f"ranking of stuck ticks (AUROC, every tick): classifier {auroc(t.s, t.stuck):.3f}   "
+             f"model p_need {auroc(t.p_need_raw, t.stuck):.3f}",
+             f"calibration, every tick: {describe(temps)}",
+             f"calibration, behind the trigger: {describe(t.saip_temps)}",
              f"state-aware costs: alpha = {g.alpha:.2f}, beta = {g.beta:.2f}"]
+    if len(prompts_used) > 1:
+        lines += ["WARNING: these rows mix answers to different prompts or title settings; compare runs made with one "
+                  "setting each."]
     if saip_temps is None:
         lines += ["note: one calibration for every system. SAIP only asks the model past its trigger, so pass the",
                   "      temperatures fitted on those ticks with --saip-calibration (replay --fit without --all-ticks)."]
@@ -173,6 +183,13 @@ def report(rows: list[dict], g: GateParams, temps: dict, n_boot: int = 2000, sai
     lines.append(f"   PRISM tuned down to SAIP's recall at the configured costs ({saip_now['recall']:.1%})")
     hit = at_recall(a, t, g, saip_now["recall"])
     lines += _table([(b, saip_now)] + ([(f"{a} (m0={hit[0]:.2g})"[:34], hit[1])] if hit else []))
+    if hit and n_boot:
+        matched = systems(t, replace(g, c0=1.0, m0=hit[0]))[a]
+        ci = bootstrap(matched, sys_now[b], t, n_boot)
+        lines += [f"   SAIP minus PRISM at this matched recall, 95% interval over resampled user-days:"]
+        lines += [f"     {label:32s}{lo:+.1%} to {hi:+.1%}" for label, (lo, hi) in
+                  (("F1", ci["f1"]), ("false-alarm (share of offers)", ci["false_alarm"]),
+                   ("flow ticks interrupted", ci["flow_interrupted"]))]
     for target in TARGET_RECALLS:
         lines.append(f"   target recall {target:.0%}")
         found, missed = [], []
@@ -199,6 +216,8 @@ def main(argv=None) -> int:
                                                "--all-ticks), used for the systems behind SAIP's trigger")
     ap.add_argument("--config", help="path to private.toml (for the gate's costs)")
     ap.add_argument("--bootstrap", type=int, default=2000, help="resamples for the intervals (0 to skip)")
+    ap.add_argument("--trigger-scale", type=float, default=1.0,
+                    help="multiply the classifier's trigger (e.g. 0.7 lets more ticks reach the model; needs --all-ticks rows)")
     a = ap.parse_args(argv)
     cal = Path(a.calibration) if a.calibration else user_config_dir() / "calibration.json"
     try:
@@ -207,7 +226,7 @@ def main(argv=None) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 2
     saip = load_temperatures(a.saip_calibration) if a.saip_calibration else None
-    print(report(rows, load_settings(a.config).gate, load_temperatures(cal), a.bootstrap, saip))
+    print(report(rows, load_settings(a.config).gate, load_temperatures(cal), a.bootstrap, saip, a.trigger_scale))
     return 0
 
 
