@@ -7,7 +7,13 @@ Temperature scaling can only stretch or squash the answers around 0.5. A model t
 everywhere, while a third of the moments it is asked about are stuck, needs a shift as well: b moves every answer
 up (b > 0) or down without changing their order, so the ranking (AUROC) is untouched and only the decisions move.
 
-Both are chosen by minimising the negative log-likelihood on held-out labels, one fit per probe. A calibration file
+    fused:        p_cal = sigmoid(w * logit(p) + v * s + b)   s = the classifier's stuck score
+
+The fused form puts the user's state into the probability itself: the model's answer and the classifier's score
+are two kinds of evidence (what is on screen; how the person is behaving), and one small logistic regression weighs
+them. With w = 1 / T and v = 0 it is Platt scaling.
+
+All are chosen by minimising the negative log-likelihood on held-out labels, one fit per probe. A calibration file
 holds T as "need" / "accept" and, for Platt, b as "need_bias" / "accept_bias"; a file without the biases is plain
 temperature scaling, so older files load unchanged.
 """
@@ -33,8 +39,16 @@ def calibrate(p: float, T: float = 1.0, eps: float = 1e-3, bias: float = 0.0) ->
     return 1.0 / (1.0 + math.exp(-z)) if z >= 0 else math.exp(z) / (1.0 + math.exp(z))
 
 
-def apply(p: float, temps: dict, probe: str, eps: float = 1e-3) -> float:
-    """Calibrate one raw answer of `probe` ("need" or "accept") with a loaded calibration file."""
+def apply(p: float, temps: dict, probe: str, eps: float = 1e-3, s: float | None = None) -> float:
+    """Calibrate one raw answer of `probe` ("need" or "accept") with a loaded calibration file.
+    A fused calibration also needs the classifier's stuck score s for the same moment."""
+    fused = temps.get(f"{probe}_fused")
+    if fused is not None:
+        if s is None:
+            raise ValueError("this calibration is fused with the stuck score: pass s")
+        w, v, b = fused
+        z = w * logit(clip(p, eps)) + v * float(s) + b
+        return 1.0 / (1.0 + math.exp(-z)) if z >= 0 else math.exp(z) / (1.0 + math.exp(z))
     return calibrate(p, temps.get(probe, 1.0), eps, temps.get(f"{probe}_bias", 0.0))
 
 
@@ -113,8 +127,35 @@ def fit_platt(p, y, eps: float = 1e-3) -> tuple[float, float]:
     return 1.0 / a, _shift_for(z, t, a)
 
 
-def fit_calibration(p_need, p_accept, y, method: str = "temperature") -> dict:
-    """Fit both probes against label y. method is "temperature" (scale only) or "platt" (scale and shift)."""
+def fit_fused(p, s, y, eps: float = 1e-3, ridge: float = 1e-3) -> list[float]:
+    """Logistic regression of the label on [logit(p), s]: returns [w, v, b]. Targets smoothed as in fit_platt."""
+    p, s, y = np.asarray(p, float), np.asarray(s, float), np.asarray(y, bool)
+    if len(p) == 0 or y.min() == y.max():
+        raise ValueError("need labelled examples of both classes to fit a calibration")
+    n_pos, n_neg = int(y.sum()), int((~y).sum())
+    t = np.where(y, (n_pos + 1) / (n_pos + 2), 1 / (n_neg + 2))
+    q = np.clip(p, eps, 1 - eps)
+    X = np.column_stack([np.log(q / (1 - q)), s, np.ones_like(s)])
+    w = np.array([1.0, 0.0, 0.0])
+    for _ in range(200):
+        m = 1.0 / (1.0 + np.exp(-np.clip(X @ w, -500, 500)))
+        grad = X.T @ (m - t) + ridge * w
+        H = (X * (m * (1 - m))[:, None]).T @ X + ridge * np.eye(3)
+        step = np.clip(np.linalg.solve(H, grad), -5, 5)
+        w = w - step
+        if np.abs(step).max() < 1e-10:
+            break
+    return [float(x) for x in w]
+
+
+def fit_calibration(p_need, p_accept, y, method: str = "temperature", s=None) -> dict:
+    """Fit both probes against label y. method is "temperature" (scale only), "platt" (scale and shift) or
+    "fused" (Platt plus the classifier's stuck score s as a second input)."""
+    if method == "fused":
+        if s is None:
+            raise ValueError("a fused calibration needs the stuck scores")
+        return {"method": "fused", "need": 1.0, "accept": 1.0,
+                "need_fused": fit_fused(p_need, s, y), "accept_fused": fit_fused(p_accept, s, y)}
     if method == "temperature":
         return {"need": fit_temperature(p_need, y), "accept": fit_temperature(p_accept, y)}
     if method == "platt":
@@ -125,6 +166,9 @@ def fit_calibration(p_need, p_accept, y, method: str = "temperature") -> dict:
 
 def describe(temps: dict) -> str:
     """One line for reports, e.g. 'Platt: need T 1.82 b +1.10, accept T 4.09 b +0.60'."""
+    if "need_fused" in temps:
+        f = lambda k: "w {:.2f} v {:+.2f} b {:+.2f}".format(*temps[k])
+        return f"fused with the stuck score: need {f('need_fused')}, accept {f('accept_fused')}"
     if "need_bias" in temps or "accept_bias" in temps:
         return (f"Platt: need T {temps.get('need', 1.0):.2f} b {temps.get('need_bias', 0.0):+.2f}, "
                 f"accept T {temps.get('accept', 1.0):.2f} b {temps.get('accept_bias', 0.0):+.2f}")
@@ -176,6 +220,9 @@ def load_temperatures(path: str | Path) -> dict:
     for k in ("need_bias", "accept_bias"):
         if k in data:
             out[k] = float(data[k])
+    for k in ("need_fused", "accept_fused"):
+        if k in data:
+            out[k] = [float(x) for x in data[k]]
     if "method" in data:
         out["method"] = str(data["method"])
     return out

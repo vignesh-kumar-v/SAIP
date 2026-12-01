@@ -20,6 +20,11 @@ from pathlib import Path
 import numpy as np
 
 from classifier.evaluate import DEV_USERS, TEST_USERS, load_day
+
+# People 21 to 30: generated only with `scripts/generate_dataset.py --users 30` (a day's seed is user * 1000 + day, so
+# people 1 to 20 come out exactly as before). Nobody has tuned anything on them: they are a second, untouched test set
+# for a method chosen after the first test set had been seen.
+FRESH_USERS = tuple(range(21, 31))
 from classifier.features import SCORING
 from classifier.loader import load_export
 from classifier.scorer import load_weights
@@ -123,8 +128,9 @@ def run_replay(client: ChatClient, settings: Settings, temps: dict, data: Path, 
 
 def _decisions(rows: list[Row], settings: Settings, temps: dict, gate: GateParams) -> dict:
     """Re-run the gate on stored probabilities under another parameter set (no new LLM calls)."""
-    spoke = np.array([decide(r.stuck_score, apply(r.p_need_raw, temps, "need"),
-                             apply(r.p_accept_raw, temps, "accept"), gate).action == SPEAK for r in rows])
+    spoke = np.array([decide(r.stuck_score, apply(r.p_need_raw, temps, "need", s=r.stuck_score),
+                             apply(r.p_accept_raw, temps, "accept", s=r.stuck_score), gate).action == SPEAK
+                      for r in rows])
     return summarise(rows, spoke)
 
 
@@ -139,7 +145,8 @@ def summarise(rows: list[Row], spoke: np.ndarray) -> dict:
 
 def fit_temps(rows: list[Row], method: str = "temperature") -> dict:
     y = [r.state == "stuck" for r in rows]
-    return fit_calibration([r.p_need_raw for r in rows], [r.p_accept_raw for r in rows], y, method)
+    return fit_calibration([r.p_need_raw for r in rows], [r.p_accept_raw for r in rows], y, method,
+                           s=[r.stuck_score for r in rows])
 
 
 def report(rows: list[Row], settings: Settings, temps: dict) -> str:
@@ -147,7 +154,7 @@ def report(rows: list[Row], settings: Settings, temps: dict) -> str:
         return "No ticks reached the LLM trigger: nothing to report."
     y = np.array([r.state == "stuck" for r in rows])
     pn = np.array([r.p_need_raw for r in rows])
-    pn_cal = np.array([apply(p, temps, "need") for p in pn])
+    pn_cal = np.array([apply(r.p_need_raw, temps, "need", s=r.stuck_score) for r in rows])
     s = np.array([r.stuck_score for r in rows])
     lines = [f"ticks sent to the LLM: {len(rows)}   LLM calls: {sum(r.calls for r in rows)}   "
              f"re-checked near the bar: {sum(r.resampled for r in rows)}",
@@ -167,7 +174,7 @@ def report(rows: list[Row], settings: Settings, temps: dict) -> str:
         "state-aware gate": _decisions(rows, settings, temps, g),
         "fixed costs (alpha = beta = 0)": _decisions(rows, settings, temps, replace(g, alpha=0.0, beta=0.0)),
     }
-    fixed_cut = summarise(rows, np.array([apply(r.p_accept_raw, temps, "accept") >= 0.5 for r in rows]))
+    fixed_cut = summarise(rows, np.array([apply(r.p_accept_raw, temps, "accept", s=r.stuck_score) >= 0.5 for r in rows]))
     systems["fixed cut p_accept >= 0.5"] = fixed_cut
     lines.append(f"  {'system':32s}{'speak':>7s}{'precision':>11s}{'recall':>8s}{'flow false alarms':>19s}")
     for name, m in systems.items():
@@ -205,5 +212,5 @@ class RowWriter:
         self.f.close()
 
 
-__all__ = ["MockClient", "run_replay", "report", "fit_temps", "write_rows", "read_rows", "RowWriter", "DEV_USERS", "TEST_USERS",
+__all__ = ["MockClient", "run_replay", "report", "fit_temps", "write_rows", "read_rows", "RowWriter", "DEV_USERS", "TEST_USERS", "FRESH_USERS",
            "load_temperatures", "save_temperatures", "QUIET"]

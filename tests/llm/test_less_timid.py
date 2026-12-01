@@ -283,3 +283,72 @@ def test_platt_stays_finite_when_the_answers_separate_the_classes():
     assert np.isfinite(T) and np.isfinite(b) and abs(b) < 50
     cal = [calibrate(x, T, bias=b) for x in p]
     assert max(cal[:40]) < 0.2 and min(cal[40:]) > 0.8
+
+
+# ---------------------------------------------------------------------------------------------------- fused
+from llm.calibration import fit_fused
+
+
+def _two_signals(n=3000, seed=3):
+    """The model and the classifier each see part of the truth; together they see more."""
+    rng = np.random.default_rng(seed)
+    y = rng.random(n) < 0.1
+    s = np.clip(np.where(y, 0.45, 0.15) + rng.normal(0, 0.15, n), 0, 1)
+    z = np.where(y, 0.5, -1.0) + rng.normal(0, 1.0, n) - 1.5
+    return 1 / (1 + np.exp(-z)), s, y
+
+
+def test_fused_ranks_better_than_either_signal_alone():
+    p, s, y = _two_signals()
+    w = fit_fused(p, s, y)
+    assert w[1] > 0                                             # a higher stuck score raises the probability
+    t = {"need_fused": w, "accept_fused": w}
+    fused = [apply(pi, t, "need", s=si) for pi, si in zip(p, s)]
+    assert auroc(fused, y) > max(auroc(p, y), auroc(s, y)) + 0.02
+    assert abs(np.mean(fused) - y.mean()) < 0.02
+
+
+def test_fused_needs_the_stuck_score_and_round_trips(tmp_path):
+    p, s, y = _two_signals(500)
+    t = fit_calibration(p, p, y, "fused", s=s)
+    with pytest.raises(ValueError):
+        apply(0.2, t, "need")
+    with pytest.raises(ValueError):
+        fit_calibration(p, p, y, "fused")
+    path = tmp_path / "fused.json"
+    save_temperatures(path, t)
+    back = load_temperatures(path)
+    assert back["need_fused"] == pytest.approx(t["need_fused"]) and describe(back).startswith("fused")
+    assert apply(0.2, back, "need", s=0.4) == pytest.approx(apply(0.2, t, "need", s=0.4))
+
+
+def test_assess_passes_the_stuck_score_to_a_fused_calibration():
+    class Fixed:
+        def complete(self, messages, **kw):
+            return [Choice("No", {"No": math.log(0.8), "Yes": math.log(0.2)})]
+    t = {"need_fused": [1.0, 4.0, 0.0], "accept_fused": [1.0, 4.0, 0.0]}
+    low = assess(Fixed(), Settings(), t, "ctx", 0.0).decision.p_need
+    high = assess(Fixed(), Settings(), t, "ctx", 0.9).decision.p_need
+    assert high > low + 0.3
+
+
+def test_compare_reports_the_fused_section(tmp_path):
+    rows_path = tmp_path / "dev.jsonl"
+    _rows_file(rows_path)
+    fused = tmp_path / "fused.json"
+    assert llm_main(["fit", str(rows_path), "--out", str(fused), "--method", "fused"]) == 0
+    rows = [json.loads(x) for x in rows_path.read_text().splitlines()]
+    text = compare.report(rows, Settings().gate, {}, n_boot=50, fused_temps=load_temperatures(fused))
+    assert "4. SAIP with the stuck score fused" in text and "matched recall 80%" in text
+    assert "SAIP fused minus PRISM" in text
+    assert compare.main([str(rows_path), "--bootstrap", "0", "--calibration", str(tmp_path / "none.json"),
+                         "--fused-calibration", str(tmp_path / "missing.json")]) == 2
+
+
+def test_fresh_people_are_never_used_for_fitting(tmp_path):
+    from llm.replay import FRESH_USERS, TEST_USERS, DEV_USERS
+    assert not set(FRESH_USERS) & (set(TEST_USERS) | set(DEV_USERS))
+    rows_path = tmp_path / "fresh.jsonl"
+    _rows_file(rows_path, users=FRESH_USERS[:2])
+    assert llm_main(["fit", str(rows_path), "--out", str(tmp_path / "x.json"), "--method", "fused"]) == 2
+    assert llm_main(["replay", "--mock", "--split", "fresh", "--fit", "--calibration", str(tmp_path / "c.json")]) == 2

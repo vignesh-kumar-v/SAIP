@@ -1,6 +1,11 @@
-# Making the model less timid: results of round 1
+# Making the model less timid: results of rounds 1 and 2
 
-Results of the experiments planned in `Less_Timid_Experiments.md`. Model: Qwen3.5 9B (`qwen3.5:9b-q8_0`) on a Colab
+Results of the experiments planned in `Less_Timid_Experiments.md`.
+
+**In short.** Round 1: window titles and Platt calibration make the model far better, but SAIP's state-aware cost
+slopes do not beat PRISM's gate. Round 2: putting the user's stuck score into the probability instead does beat
+PRISM's gate on ten new people, on a success rule fixed before testing: at 80% recall it interrupts focused work
+about 30% less (20.6% against 29.4% of flow moments) with higher precision (34.0% against 26.7%). Model: Qwen3.5 9B (`qwen3.5:9b-q8_0`) on a Colab
 T4 GPU, thinking off. Background: `PRISM_Comparison.md`.
 
 ## The problem
@@ -86,24 +91,91 @@ Classifier AUROC on test: 0.778.
   (0.713 to 0.659) and made calibration unstable, so its gain on synthetic data was at least partly the prompt
   describing our generator. The selection rule had already excluded it.
 
-## Next steps: fixing the gate
+# Round 2: the user's state as evidence
 
-1. **Put the user's state into the probability instead of the costs.** The trigger and the cost slopes both use the
-   classifier's stuck score to override the model. The next version feeds the stuck score into the calibration as a
-   second input, so the model's answer (what is on screen) and the stuck score (how the person behaves) are weighed
-   together, and the model is asked at every moment instead of only past the trigger. Early dev checks,
-   cross-validated by person, are promising, but they are dev numbers and the method was chosen after the test
-   people had been seen.
-2. **Judge it on new people.** The generator seeds each person by ID, so people 21 to 30 are new and untouched
-   (people 1 to 20 come out byte-identical). The success rule will be fixed in `Less_Timid_Experiments.md` before any
-   fresh result is seen: at 50% and 80% recall, fewer flow interruptions and higher precision than PRISM's gate,
-   with 95% intervals that exclude zero.
-3. **Report whatever it shows.** If the new gate wins on new people, that is the gate result. If not, titles and Platt
-   scaling remain the main findings, with the state-aware result reported as a tested negative.
+## What changed
 
-The fresh runs need about one hour of GPU and are waiting on Colab's GPU allowance.
+Round 1 showed that the stuck score was being used in the wrong place. The hard trigger stops the model from being
+asked at all, and it passes only 43% of stuck ticks to a model that now ranks better than the trigger. The cost
+slopes only move the bar. Round 2 puts the stuck score into the probability itself:
+
+    p = sigmoid(w * logit(p_model) + v * s + b)        fitted on the dev people (`llm fit --method fused`)
+
+The model's answer (what is on the screen) and the classifier's stuck score (how the person behaves) are weighed by
+one logistic regression. The model is asked at every sampled moment; the gate and its costs are unchanged.
+
+## How it was tested
+
+The round-1 test people had been seen, and this method was chosen after seeing them, so it was judged on **ten new
+people (21 to 30)**. The generator seeds each person-day by ID, so people 1 to 20 come out byte-identical and earlier
+results are unaffected. The success rule was written into `Less_Timid_Experiments.md` before any fresh result
+existed: with titles, at **both 50% and 80% recall**, SAIP fused must interrupt flow less **and** be more precise
+than PRISM's gate, each with a 95% interval (resampling user-days) that excludes zero. Calibrations were fitted on
+the dev answers from round 1 and not changed afterwards. PRISM's gate got its best version: Platt scaling fitted on
+every dev tick, the same model answers, the same search for its miss cost.
+
+Run: 1,000 ticks per setting, 113 user-days, 10% stuck, Qwen3.5 9B on a Kaggle T4. The reports were re-scored
+independently from the saved answers and matched line for line.
+
+## Results on the fresh people
+
+**Titles on (the primary test): the rule is met.**
+
+| Matched recall | | PRISM's gate | SAIP fused | Difference, 95% interval |
+|---|---|---|---|---|
+| 50% | Precision | 56.7% | **68.9%** | +2.9 to +21.9 |
+| 50% | Flow ticks interrupted | 4.8% | **2.7%** | −3.6 to −0.7 |
+| 80% | Precision | 26.7% | **34.0%** | +4.4 to +10.3 |
+| 80% | Flow ticks interrupted | 29.4% | **20.6%** | −11.2 to −6.5 |
+
+At 30% recall the two did not differ significantly (both speak rarely there). Ranking of stuck moments (AUROC): fused
+0.908, the model alone 0.886, the classifier alone 0.805.
+
+**Titles off (secondary): also met, with a caveat.**
+
+| Matched recall | | PRISM's gate | SAIP fused | Difference, 95% interval |
+|---|---|---|---|---|
+| 50% | Precision | 25.5% | **32.5%** | +0.6 to +13.3 |
+| 50% | Flow ticks interrupted | 19.2% | **12.3%** | −11.0 to −2.5 |
+| 80% | Precision | 12.7% | **17.0%** | +2.0 to +6.8 |
+| 80% | Flow ticks interrupted | 68.8% | **44.4%** | −30.3 to −18.0 |
+
+Without titles the fitted calibration gives the model's answer almost no weight (w = −0.27 against v = +8.06 for the
+stuck score), and the fused ranking (0.767) is below the classifier alone (0.805). So this result shows that the
+classifier's state signal beats the model alone; it does not show the two combining. With titles they do combine.
+
+**Ablation: state-aware against fixed costs, both on the fused probability.** No consistent effect. With titles, fixed
+costs were slightly better at 50% recall (precision −9.6 to −1.1 for state-aware) and no different at 80%; without
+titles, state-aware costs were slightly better (flow −3.6 to −1.4 at 50%, −3.4 to −1.4 at 80%). The state signal helps
+as evidence in the probability, not as a multiplier on the costs.
+
+**Round 1's design on the same fresh people** (trigger + state-aware costs) behaved as on the round-1 test: at
+matched recall no significant difference from PRISM's gate, and it cannot reach 80% recall because the trigger passes
+only 49% of stuck ticks.
+
+## What this means
+
+- **SAIP's central idea holds when the state is used as evidence.** A gate that weighs how the person is behaving
+  alongside the model's reading of the screen interrupts focused work less than a state-blind gate at the same
+  recall, and its offers are more often wanted. The gain is largest at the high recall a useful assistant needs.
+- **How the state is used matters more than whether it is used.** As a hard trigger it capped recall; as cost slopes
+  it did nothing measurable; as a calibration input it helped.
+- **Titles are what let the model contribute.** Without them the best gate is essentially the classifier.
+
+## Limits
+
+- Synthetic people and synthetic labels from our own generator.
+- The fused method was chosen after the round-1 test people had been seen; the fresh people and the rule fixed in
+  advance are how that was handled.
+- One model, Qwen3.5 9B. "PRISM's gate" is PRISM's decision rule with its best calibration on our data, not PRISM's
+  fine-tuned model.
+- No acceptance label: p_accept is fitted on the stuck label.
+- SAIP fused asks the model at every sampled moment, not only past the trigger: more model calls in the live app,
+  which a local model makes affordable. The live app is unchanged unless a fused calibration file is installed.
+- The fused method could not be checked on ProactiveBench, whose event sentences carry no stuck score.
 
 ## Reproducing
 
-The commands are in `Less_Timid_Experiments.md` (steps 1 to 5). Run outputs (`*.jsonl`, calibration files and
+The commands are in `Less_Timid_Experiments.md`: steps 1 to 5 for round 1, "Runs" under Round 2 for round 2. Run
+outputs (`*.jsonl`, calibration files and
 reports) are kept out of the repository; the numbers above come from those reports.
