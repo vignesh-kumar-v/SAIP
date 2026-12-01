@@ -25,7 +25,8 @@ from classifier.loader import load_export
 from classifier.scorer import load_weights
 
 from .assess import Assessment, assess
-from .calibration import auroc, brier, calibrate, ece, fit_temperature, load_temperatures, save_temperatures
+from .calibration import (apply, auroc, brier, describe, ece, fit_calibration, load_temperatures,
+                          save_temperatures)
 from .client import Choice, ChatClient
 from .config import GateParams, Settings
 from .context import build_context
@@ -66,10 +67,17 @@ class Row:
     tau: float
     resampled: bool
     calls: int
+    theta: float = 0.0           # the classifier's trigger for this day's profile (what `llm.compare` gates on)
+    prompt: str = "default"      # which prompt set produced p_need_raw and p_accept_raw (llm/prompts.py)
+    titles: bool = False         # whether the model was shown window titles
 
 
-def sample_ticks(data: Path, users, use_hooks: bool, stride_s: float, max_assess: int):
-    """Yield (day, trace, tick index, trigger threshold) for ticks the classifier would hand to the LLM."""
+def sample_ticks(data: Path, users, use_hooks: bool, stride_s: float, max_assess: int, all_ticks: bool = False):
+    """Yield (day, trace, tick index, trigger threshold) for ticks the classifier would hand to the LLM.
+
+    With all_ticks, every scored tick on the stride is yielded, triggered or not. That is what a comparison with
+    PRISM needs: PRISM has no classifier in front of it and judges every event (see docs/PRISM_Comparison.md).
+    """
     index = json.loads((data / "index.json").read_text(encoding="utf-8"))
     picks = []
     for rec in index:
@@ -79,7 +87,7 @@ def sample_ticks(data: Path, users, use_hooks: bool, stride_s: float, max_assess
         theta = load_weights("with_hooks" if day.series.hooks and use_hooks else "window_input_afk").threshold
         step = max(1, int(stride_s / 5.0))
         idx = [i for i in range(0, len(day.score), step)
-               if day.series.pause[i] == SCORING and day.score[i] >= theta]
+               if day.series.pause[i] == SCORING and (all_ticks or day.score[i] >= theta)]
         picks.append((rec, day, theta, idx))
     flat = [(k, i) for k, (_, _, _, idx) in enumerate(picks) for i in idx]
     if len(flat) > max_assess:
@@ -91,22 +99,32 @@ def sample_ticks(data: Path, users, use_hooks: bool, stride_s: float, max_assess
 
 
 def run_replay(client: ChatClient, settings: Settings, temps: dict, data: Path, users, use_hooks=True,
-               stride_s=120.0, max_assess=200) -> list[Row]:
+               stride_s=120.0, max_assess=200, all_ticks=False, skip: int = 0, sink=None, progress=None) -> list[Row]:
+    """Assess the sampled ticks in order. The first `skip` are passed over (they are already saved: the order is
+    fixed by the data and the arguments, so a rerun with the same arguments resumes where the last one stopped).
+    `sink` is called with each new row as soon as it exists, so a dropped connection loses nothing."""
     rows: list[Row] = []
-    traces: dict = {}
-    for day, trace, i, _ in sample_ticks(data, users, use_hooks, stride_s, max_assess):
+    for n, (day, trace, i, theta) in enumerate(sample_ticks(data, users, use_hooks, stride_s, max_assess, all_ticks)):
+        if n < skip:
+            continue
         t = float(day.series.times[i])
         ctx = build_context(trace, t, settings.llm.lookback_s, settings.llm.include_titles, settings.llm.private_apps)
         a: Assessment = assess(client, settings, temps, ctx, float(day.score[i]))
-        rows.append(Row(day.user, t, str(day.state[i]), float(day.score[i]), a.p_need_raw, a.p_accept_raw,
-                        a.decision.action, a.decision.tau, a.resampled, a.calls))
+        row = Row(day.user, t, str(day.state[i]), float(day.score[i]), a.p_need_raw, a.p_accept_raw,
+                  a.decision.action, a.decision.tau, a.resampled, a.calls, float(theta), settings.llm.prompt,
+                  settings.llm.include_titles)
+        rows.append(row)
+        if sink:
+            sink(row)
+        if progress and (n + 1) % 50 == 0:
+            progress(f"  {n + 1} ticks assessed")
     return rows
 
 
 def _decisions(rows: list[Row], settings: Settings, temps: dict, gate: GateParams) -> dict:
     """Re-run the gate on stored probabilities under another parameter set (no new LLM calls)."""
-    spoke = np.array([decide(r.stuck_score, calibrate(r.p_need_raw, temps["need"]),
-                             calibrate(r.p_accept_raw, temps["accept"]), gate).action == SPEAK for r in rows])
+    spoke = np.array([decide(r.stuck_score, apply(r.p_need_raw, temps, "need"),
+                             apply(r.p_accept_raw, temps, "accept"), gate).action == SPEAK for r in rows])
     return summarise(rows, spoke)
 
 
@@ -119,10 +137,9 @@ def summarise(rows: list[Row], spoke: np.ndarray) -> dict:
                 flow_false_alarm=float((spoke & flow).sum() / flow.sum()) if flow.any() else float("nan"))
 
 
-def fit_temps(rows: list[Row]) -> dict:
+def fit_temps(rows: list[Row], method: str = "temperature") -> dict:
     y = [r.state == "stuck" for r in rows]
-    return {"need": fit_temperature([r.p_need_raw for r in rows], y),
-            "accept": fit_temperature([r.p_accept_raw for r in rows], y)}
+    return fit_calibration([r.p_need_raw for r in rows], [r.p_accept_raw for r in rows], y, method)
 
 
 def report(rows: list[Row], settings: Settings, temps: dict) -> str:
@@ -130,7 +147,7 @@ def report(rows: list[Row], settings: Settings, temps: dict) -> str:
         return "No ticks reached the LLM trigger: nothing to report."
     y = np.array([r.state == "stuck" for r in rows])
     pn = np.array([r.p_need_raw for r in rows])
-    pn_cal = np.array([calibrate(p, temps["need"]) for p in pn])
+    pn_cal = np.array([apply(p, temps, "need") for p in pn])
     s = np.array([r.stuck_score for r in rows])
     lines = [f"ticks sent to the LLM: {len(rows)}   LLM calls: {sum(r.calls for r in rows)}   "
              f"re-checked near the bar: {sum(r.resampled for r in rows)}",
@@ -140,7 +157,7 @@ def report(rows: list[Row], settings: Settings, temps: dict) -> str:
              f"  classifier score alone      {auroc(s, y):.3f}",
              f"  LLM p_need (raw)            {auroc(pn, y):.3f}",
              "",
-             f"calibration of p_need vs the stuck label (T = {temps['need']:.2f}):",
+             f"calibration of p_need vs the stuck label ({describe(temps)}):",
              f"  raw          ECE {ece(pn, y):.3f}   Brier {brier(pn, y):.3f}",
              f"  calibrated   ECE {ece(pn_cal, y):.3f}   Brier {brier(pn_cal, y):.3f}",
              "",
@@ -150,7 +167,7 @@ def report(rows: list[Row], settings: Settings, temps: dict) -> str:
         "state-aware gate": _decisions(rows, settings, temps, g),
         "fixed costs (alpha = beta = 0)": _decisions(rows, settings, temps, replace(g, alpha=0.0, beta=0.0)),
     }
-    fixed_cut = summarise(rows, np.array([calibrate(r.p_accept_raw, temps["accept"]) >= 0.5 for r in rows]))
+    fixed_cut = summarise(rows, np.array([apply(r.p_accept_raw, temps, "accept") >= 0.5 for r in rows]))
     systems["fixed cut p_accept >= 0.5"] = fixed_cut
     lines.append(f"  {'system':32s}{'speak':>7s}{'precision':>11s}{'recall':>8s}{'flow false alarms':>19s}")
     for name, m in systems.items():
@@ -163,5 +180,30 @@ def write_rows(path: Path, rows: list[Row]) -> None:
     path.write_text("".join(json.dumps(r.__dict__) + "\n" for r in rows), encoding="utf-8")
 
 
-__all__ = ["MockClient", "run_replay", "report", "fit_temps", "write_rows", "DEV_USERS", "TEST_USERS",
+def read_rows(path: Path) -> list[Row]:
+    """Rows saved by an earlier run (fields added since then take their defaults)."""
+    known = set(Row.__dataclass_fields__)
+    out = []
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            out.append(Row(**{k: v for k, v in json.loads(line).items() if k in known}))
+    return out
+
+
+class RowWriter:
+    """Appends each row to the file and flushes, so the file always holds every answer received so far."""
+
+    def __init__(self, path: Path, append: bool):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.f = path.open("a" if append else "w", encoding="utf-8")
+
+    def __call__(self, row: Row) -> None:
+        self.f.write(json.dumps(row.__dict__) + "\n")
+        self.f.flush()
+
+    def close(self) -> None:
+        self.f.close()
+
+
+__all__ = ["MockClient", "run_replay", "report", "fit_temps", "write_rows", "read_rows", "RowWriter", "DEV_USERS", "TEST_USERS",
            "load_temperatures", "save_temperatures", "QUIET"]

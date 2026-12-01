@@ -1,26 +1,54 @@
-"""python -m llm replay | gate
+"""python -m llm replay | fit | gate
 
   replay   run synthetic days through the probes and the gate and report (needs an endpoint, or --mock)
+  fit      fit a calibration from rows saved by `replay --out` (no model needed)
   gate     print the bar tau for a grid of stuck scores, to see what the costs do
 """
 from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import replace
 from pathlib import Path
 
-from .calibration import load_temperatures, save_temperatures
+from .calibration import describe, load_temperatures, save_temperatures
 from .client import LLMError, OpenAIChatClient
 from .config import load_settings, user_config_dir
 from .gate import decide, threshold
-from .replay import DEV_USERS, TEST_USERS, MockClient, fit_temps, report, run_replay, write_rows
+from .prompts import VARIANTS
+from .replay import DEV_USERS, TEST_USERS, MockClient, RowWriter, fit_temps, read_rows, report, run_replay
 
 
 def cmd_replay(a) -> int:
     settings = load_settings(a.config)
+    if a.prompt:
+        settings = replace(settings, llm=replace(settings.llm, prompt=a.prompt))
+    if a.titles:
+        settings = replace(settings, llm=replace(settings.llm, include_titles=True))
     users = {"dev": DEV_USERS, "test": TEST_USERS, "all": range(1, 21)}[a.split]
     cal_path = Path(a.calibration) if a.calibration else user_config_dir() / "calibration.json"
+    if a.fit and a.split == "test":
+        print("refusing to fit a calibration on the test people; use --split dev", file=sys.stderr)
+        return 2
     temps = load_temperatures(cal_path)
+    out = Path(a.out) if a.out else None
+    done = []
+    if a.resume:
+        if not out:
+            print("--resume needs --out (the file to continue)", file=sys.stderr)
+            return 2
+        done = read_rows(out) if out.is_file() else []
+        want = (settings.llm.prompt, settings.llm.include_titles)
+        other = {(r.prompt, r.titles) for r in done} - {want}
+        if other:
+            name = lambda k: k[0] + (" + titles" if k[1] else "")
+            print(f"{out} holds answers made with '{', '.join(sorted(map(name, other)))}', not '{name(want)}': "
+                  "use another --out", file=sys.stderr)
+            return 2
+    elif out and out.is_file() and out.stat().st_size and not a.overwrite:
+        print(f"{out} already exists: add --resume to continue it, --overwrite to start again, or use another --out",
+              file=sys.stderr)
+        return 2
     if a.mock:
         client, note = MockClient(), "MOCK backend: pipeline check only, says nothing about a real model"
     else:
@@ -29,24 +57,58 @@ def cmd_replay(a) -> int:
         except ValueError as e:
             print(f"error: {e}\n(use --mock to run the pipeline without a model)", file=sys.stderr)
             return 2
-    print(note)
+    print(f"{note}   prompt: {settings.llm.prompt}   titles: {'on' if settings.llm.include_titles else 'off'}")
+    if done:
+        print(f"{len(done)} ticks already saved in {out}; continuing from there")
+    sink = RowWriter(out, append=bool(done)) if out else None
     try:
-        rows = run_replay(client, settings, temps, Path(a.data), users, not a.no_hooks, a.stride, a.max_assess)
+        rows = run_replay(client, settings, temps, Path(a.data), users, not a.no_hooks, a.stride, a.max_assess,
+                          all_ticks=a.all_ticks, skip=len(done), sink=sink, progress=print)
     except LLMError as e:
         print(f"error: {e}", file=sys.stderr)
+        if out:
+            print(f"The answers so far are saved in {out}; run the same command with --resume to continue.",
+                  file=sys.stderr)
         return 1
+    finally:
+        if sink:
+            sink.close()
+    rows = done + rows
     if a.fit:
-        if a.split == "test":
-            print("refusing to fit temperatures on the test people; use --split dev", file=sys.stderr)
-            return 2
-        temps = fit_temps(rows)
+        temps = fit_temps(rows, a.method)
         save_temperatures(cal_path, temps)
-        print(f"fitted T_need = {temps['need']:.2f}, T_accept = {temps['accept']:.2f}, saved to {cal_path}\n"
-              "note: the generator has no acceptance label, so T_accept was fitted on the stuck label as a stand-in")
+        print(f"fitted {describe(temps)}; saved to {cal_path}\n"
+              "note: the generator has no acceptance label, so p_accept was fitted on the stuck label as a stand-in")
     print(report(rows, settings, temps))
-    if a.out:
-        write_rows(Path(a.out), rows)
-        print(f"\nper-tick rows written to {a.out}")
+    if out:
+        print(f"\nper-tick rows written to {out}")
+    return 0
+
+
+def cmd_fit(a) -> int:
+    """Fit a calibration from saved rows. --triggered-only keeps the ticks past the classifier's trigger: that is what
+    SAIP's model is asked about in use, so it is SAIP's calibration. Without it, every tick: PRISM's calibration."""
+    try:
+        rows = read_rows(Path(a.rows))
+    except OSError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    test = sorted({r.user for r in rows} & set(TEST_USERS))
+    if test:
+        print(f"refusing to fit on rows from the test people (users {test}); fit on a --split dev run",
+              file=sys.stderr)
+        return 2
+    if a.triggered_only:
+        rows = [r for r in rows if r.stuck_score >= r.theta]
+    try:
+        temps = fit_temps(rows, a.method)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    save_temperatures(Path(a.out), temps)
+    stuck = sum(r.state == "stuck" for r in rows)
+    print(f"{len(rows)} ticks ({stuck} stuck){' past the trigger' if a.triggered_only else ''}: "
+          f"fitted {describe(temps)}; saved to {a.out}")
     return 0
 
 
@@ -69,12 +131,28 @@ def main(argv=None) -> int:
     r.add_argument("--stride", type=float, default=120.0, help="seconds between sampled ticks")
     r.add_argument("--max-assess", type=int, default=200, help="cap on assessments (each is 2-3 LLM calls)")
     r.add_argument("--no-hooks", action="store_true", help="window, input and AFK only")
-    r.add_argument("--fit", action="store_true", help="fit and save calibration temperatures (dev people only)")
+    r.add_argument("--fit", action="store_true", help="fit and save a calibration (dev people only)")
+    r.add_argument("--method", choices=["temperature", "platt"], default="temperature",
+                   help="with --fit: temperature (scale only) or platt (scale and shift)")
+    r.add_argument("--prompt", choices=VARIANTS, help="prompt set to use instead of [llm] prompt in private.toml")
+    r.add_argument("--titles", action="store_true",
+                   help="show the model window titles (synthetic data only; the live app follows include_titles)")
+    r.add_argument("--resume", action="store_true", help="continue the run saved in --out")
+    r.add_argument("--overwrite", action="store_true", help="replace --out if it exists")
     r.add_argument("--mock", action="store_true", help="deterministic stand-in for the model")
     r.add_argument("--calibration", help="where temperatures are read and saved")
     r.add_argument("--config", help="path to private.toml")
-    r.add_argument("--out", help="write per-tick rows as jsonl")
+    r.add_argument("--out", help="write per-tick rows as jsonl, one line as each tick is assessed")
+    r.add_argument("--all-ticks", action="store_true",
+                   help="assess every sampled tick, not only those above the classifier's trigger (for `python -m llm.compare`)")
     r.set_defaults(fn=cmd_replay)
+    f = sub.add_parser("fit", help="fit a calibration from saved rows (no model needed)")
+    f.add_argument("rows", help="rows saved by `replay --split dev --out`")
+    f.add_argument("--out", required=True, help="where to save the calibration")
+    f.add_argument("--method", choices=["temperature", "platt"], default="platt")
+    f.add_argument("--triggered-only", action="store_true",
+                   help="only ticks past the classifier's trigger (SAIP's calibration)")
+    f.set_defaults(fn=cmd_fit)
     g = sub.add_parser("gate", help="show the bar for a grid of stuck scores")
     g.add_argument("--p-need", type=float, default=0.6)
     g.add_argument("--p-accept", type=float, default=0.5)
