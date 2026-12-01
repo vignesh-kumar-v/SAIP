@@ -1,2 +1,14 @@
+# Runtime dependencies (kept in step with [project.dependencies] in pyproject.toml)
 numpy>=1.26
+tomli>=2; python_version < "3.11"   # tomllib backport for Python 3.10
+pystray>=0.19                       # tray icon
+pillow>=9                           # draws the tray icon
+pynput>=1.7                         # typed-text monitor
+
+# macOS only: AppKit/Foundation/PyObjCTools (tray) and ApplicationServices (accessibility prompt).
+# pystray and pynput already pull these in; listed so the imports are explicit.
+pyobjc-framework-Cocoa>=9; sys_platform == "darwin"
+pyobjc-framework-ApplicationServices>=9; sys_platform == "darwin"
+
+# Development
 pytest>=8
