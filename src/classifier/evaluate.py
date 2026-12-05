@@ -62,7 +62,7 @@ def load_day(day_dir: Path, user: int, use_hooks: bool, window_s: float) -> tupl
 def load_days(data: Path, users, use_hooks: bool, window_s: float) -> tuple[list, str]:
     days, profile = [], ""
     for rec in json.loads((data / "index.json").read_text(encoding="utf-8")):
-        if rec["user"] in users:
+        if rec["user"] in users and not rec.get("excluded"):
             day, profile = load_day(data / rec["path"], rec["user"], use_hooks, window_s)
             days.append(day)
     if not days:

@@ -25,6 +25,9 @@ from classifier.evaluate import DEV_USERS, TEST_USERS, load_day
 # people 1 to 20 come out exactly as before). Nobody has tuned anything on them: they are a second, untouched test set
 # for a method chosen after the first test set had been seen.
 FRESH_USERS = tuple(range(21, 31))
+# Real people imported with `python -m realdata import` are numbered from 101 (see realdata/importer.py). Their days
+# are only ever scored: every calibration comes from the synthetic dev people.
+REAL_USERS = tuple(range(101, 1000))
 from classifier.features import SCORING
 from classifier.loader import load_export
 from classifier.scorer import load_weights
@@ -86,7 +89,7 @@ def sample_ticks(data: Path, users, use_hooks: bool, stride_s: float, max_assess
     index = json.loads((data / "index.json").read_text(encoding="utf-8"))
     picks = []
     for rec in index:
-        if rec["user"] not in users:
+        if rec["user"] not in users or rec.get("excluded"):    # real days the protocol excludes (too short)
             continue
         day, _ = load_day(data / rec["path"], rec["user"], use_hooks, 60.0)
         theta = load_weights("with_hooks" if day.series.hooks and use_hooks else "window_input_afk").threshold
@@ -212,5 +215,5 @@ class RowWriter:
         self.f.close()
 
 
-__all__ = ["MockClient", "run_replay", "report", "fit_temps", "write_rows", "read_rows", "RowWriter", "DEV_USERS", "TEST_USERS", "FRESH_USERS",
+__all__ = ["MockClient", "run_replay", "report", "fit_temps", "write_rows", "read_rows", "RowWriter", "DEV_USERS", "TEST_USERS", "FRESH_USERS", "REAL_USERS",
            "load_temperatures", "save_temperatures", "QUIET"]
