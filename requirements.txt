@@ -12,3 +12,8 @@ pyobjc-framework-ApplicationServices>=9; sys_platform == "darwin"
 
 # Development
 pytest>=8
+
+# Optional: LLM judges on Vertex AI for the real-data evaluation (python -m realjudge); pip install -e ".[judge]"
+# google-genai>=3.7
+# openai>=3
+# anthropic[vertex]>=2

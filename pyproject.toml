@@ -19,6 +19,7 @@ dependencies = [
 dev = ["pytest>=8"]
 typing = []                       # kept so `pip install -e ".[typing]"` still works; pynput is a core dependency now
 tray = []                         # likewise for pystray and Pillow
+judge = ["google-genai>=3.7", "openai>=3", "anthropic[vertex]>=2"]   # LLM judges on Vertex AI (python -m realjudge)
 
 [project.scripts]
 saip = "saip.cli:main"
