@@ -27,6 +27,9 @@ MIN_ACTIVE_HOURS = 2.0              # fixed in docs/Real_Data_Study.md before an
 STATE_FOR = {"stuck": "stuck", "focused": "flow"}
 NEEDED = {"currentwindow": "window", "afkstatus": "afk", "os.hid.input": "input"}
 REDACTED = "[private]"
+# SAIP's own windows (its dashboard "SAIP · possibly stuck", its pop-ups, a terminal running `saip run`) would tell the
+# model what SAIP thought. On days recorded while SAIP was running, their titles are always blanked.
+ALWAYS_REDACT = ["SAIP", "saip run", "saip doctor"]
 
 
 def _ts(s: str) -> datetime:
@@ -46,6 +49,7 @@ class DaySummary:
     focused_min: float
     redacted: int
     excluded: str = ""
+    delay_days: float | None = None
     warnings: list = field(default_factory=list)
 
 
@@ -106,8 +110,20 @@ def _active_hours(afk_events: list) -> float:
     return sum(e["duration"] for e in afk_events if e["data"].get("status") == "not-afk") / 3600
 
 
+def label_delay_days(date: str, tz_offset_min: int, created: str | None) -> float | None:
+    """Days between the end of the labelled day and the moment the labels file was saved (recorded, see protocol)."""
+    if not created:
+        return None
+    try:
+        end = datetime.fromisoformat(date).replace(tzinfo=timezone(timedelta(minutes=tz_offset_min))) + timedelta(days=1)
+        return round((_ts(created) - end).total_seconds() / 86400, 2)
+    except ValueError:
+        return None
+
+
 def import_day(export: dict, date: str, day_labels: dict, tz_offset_min: int, out_dir: Path,
-               redact_words: list[str], strip_titles: bool, participant: str, labels_sha256: str = "") -> DaySummary:
+               redact_words: list[str], strip_titles: bool, participant: str, labels_sha256: str = "",
+               delay_days: float | None = None) -> DaySummary:
     local = timezone(timedelta(minutes=tz_offset_min))
     a = datetime.fromisoformat(date).replace(tzinfo=local)
     b = a + timedelta(days=1)
@@ -122,7 +138,7 @@ def import_day(export: dict, date: str, day_labels: dict, tz_offset_min: int, ou
             continue
         found.add(typ)
         if typ == "currentwindow":
-            redacted += _redact(events, redact_words, strip_titles)
+            redacted += _redact(events, ALWAYS_REDACT + list(redact_words), strip_titles)
         buckets[bid] = {k: v for k, v in bucket.items() if k != "events"} | {"events": events}
     missing = [NEEDED[t] for t in NEEDED if t not in found]
     if missing:
@@ -157,6 +173,7 @@ def import_day(export: dict, date: str, day_labels: dict, tz_offset_min: int, ou
         "stuck_spells": summary.stuck_spells, "focused_minutes": round(summary.focused_min, 1),
         "titles": "dropped" if strip_titles else ("redacted by keyword" if redact_words else "kept"),
         "titles_redacted": redacted, "excluded": summary.excluded, "labels_sha256": labels_sha256,
+        "label_delay_days": delay_days,
         "imported": datetime.now(timezone.utc).isoformat(timespec="seconds")}, indent=2), encoding="utf-8")
     return summary
 
@@ -172,7 +189,8 @@ def user_id_for(root: Path, participant: str) -> int:
 
 
 def import_person(export_path: Path, labels_path: Path, root: Path, participant: str | None = None,
-                  redact_words: list[str] | None = None, strip_titles: bool = False) -> list[DaySummary]:
+                  redact_words: list[str] | None = None, strip_titles: bool = False,
+                  dates: list[str] | None = None) -> list[DaySummary]:
     labels = load_labels(labels_path)
     digest = hashlib.sha256(Path(labels_path).read_bytes()).hexdigest()   # committed before any model run: see the protocol
     participant = participant or labels.get("participant") or "P?"
@@ -185,12 +203,20 @@ def import_person(export_path: Path, labels_path: Path, root: Path, participant:
     index = [r for r in index if r["user"] != user]                # re-importing a person replaces their days
     out = []
     reviewed = sorted(d for d, day in labels.get("days", {}).items() if day.get("reviewed"))
+    if dates:
+        missing = sorted(set(dates) - set(reviewed))
+        if missing:
+            raise ValueError(f"{labels_path}: {', '.join(missing)} not labelled and marked reviewed")
+        reviewed = sorted(dates)
     if not reviewed:
         raise ValueError(f"{labels_path}: no day is marked as reviewed; mark each finished day on the labelling page")
     for n, date in enumerate(reviewed, 1):
         rel = f"user{user}/{date}"
-        s = import_day(export, date, labels["days"][date], int(labels.get("tz_offset_min", 0)), root / rel,
-                       redact_words or [], strip_titles, participant, digest)
+        tz = int(labels.get("tz_offset_min", 0))
+        delay = label_delay_days(date, tz, labels.get("created"))
+        s = import_day(export, date, labels["days"][date], tz, root / rel,
+                       redact_words or [], strip_titles, participant, digest, delay)
+        s.delay_days = delay
         index.append({"user": user, "day": n, "date": date, "path": rel, "participant": participant,
                       "source": "real", "labels_sha256": digest, **({"excluded": s.excluded} if s.excluded else {})})
         out.append(s)

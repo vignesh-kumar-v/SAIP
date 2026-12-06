@@ -153,3 +153,48 @@ minutes of GPU per participant-day on a T4.
 The public labelled Active Window Tracking dataset (Beerepoot, 2024: one person, four weeks, labelled by task) has
 window titles only, no typing or AFK streams, and labels tasks rather than being stuck, so neither our classifier
 nor the stuck label can be applied to it.
+
+---
+
+## Amendment 1: days already recorded, labelled afterwards (6 December 2026, 00:30 MST)
+
+**Written before any real data was imported or scored.** Everything above still applies except where this section
+changes it.
+
+**Why.** There is not enough time before the deadline to record new days. Everyone's ActivityWatch has been running
+for weeks, so the study uses days **already recorded**, labelled afterwards with the same page and the same
+definitions.
+
+**Which days.**
+- **Main analysis:** recent days (1 December onward) that the participant remembers, labelled **within 4 days** of the
+  day. The importer records each day's labelling delay automatically (the time between the end of the day and the
+  moment the labels file was saved), and every report lists it.
+- **Older day (optional):** at most **one** earlier day per participant, chosen because it is clearly remembered,
+  chosen **before** any scoring, and labelled with the same rules. Older days are analysed **separately**
+  (`data/real-older`) and never pooled with the main days, because memory after weeks is weaker and a person may
+  label from what the timeline shows rather than from what they remember, which would favour SAIP.
+- Labelling instructions for an older day: mark only stretches you genuinely remember; leave anything uncertain
+  unmarked, even if the timeline "looks" stuck.
+
+**What counts as work.** Any task the person was trying to get done at the computer: coding, writing, studying
+(including from videos), configuring or modding software. Leisure is left unmarked.
+
+**SAIP on screen.** Past days may include time when SAIP was running. The importer always blanks window titles that
+mention SAIP (its dashboard, its pop-ups, `saip run`), so the model cannot read SAIP's own verdict. The switching to
+and from those windows remains, which is a small bias in SAIP's favour on those days; it is reported.
+
+**Unchanged.** The definitions, the reviewed-day rule, the 2-hour minimum, the systems, the primary test, the
+secondary analyses, the 40-stuck-minute minimum (for the main analysis), 30-minute blocks, the rule that no
+calibration is fitted on real data, and the commitment of the labels fingerprints before any model run.
+
+**Commands under this amendment** (per participant; dates are that person's own):
+
+```
+python -m realdata import --export P1/aw-buckets-export.json --labels P1/saip-labels-P1.json --participant P1 \
+    --dates 2026-12-02,2026-12-03,2026-12-04 --out data/real
+python -m realdata import --export P1/aw-buckets-export.json --labels P1/saip-labels-P1.json --participant P1 \
+    --dates 2026-11-17 --out data/real-older
+```
+
+The older days are scored with the same commands as the main days, with `--data data/real-older`, and reported in a
+separate table.

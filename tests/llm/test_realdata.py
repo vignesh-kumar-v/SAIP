@@ -154,3 +154,30 @@ def test_block_resampling_and_classifier_baseline(tmp_path):
     assert "resampled as 20 30-minute blocks" in text and "over resampled 30-minute blocks" in text
     assert "classifier alone (s>=" in text and "SAIP fused minus the classifier alone" in text
     assert len(np.unique(compare.Ticks(rows, {}, block_minutes=30).day)) == 20
+
+
+def test_dates_option_and_label_delay(synth, tmp_path):
+    exp, lab = _as_real(synth, tmp_path)
+    data = json.loads(lab.read_text(encoding="utf-8"))
+    first, second = sorted(data["days"])
+    data["created"] = f"{second}T20:00:00+00:00"                  # saved on the evening of the second day
+    lab.write_text(json.dumps(data), encoding="utf-8")
+    days = import_person(exp, lab, tmp_path / "main", dates=[first])
+    assert [d.date for d in days] == [first] and days[0].delay_days is not None and days[0].delay_days > 0
+    rel = json.loads((tmp_path / "main" / "index.json").read_text(encoding="utf-8"))[0]["path"]
+    assert json.loads((tmp_path / "main" / rel / "manifest.json").read_text(encoding="utf-8"))["label_delay_days"] > 0
+    with pytest.raises(ValueError, match="not labelled"):
+        import_person(exp, lab, tmp_path / "x", dates=["2020-01-01"])
+
+
+def test_saip_own_windows_are_always_blanked(synth, tmp_path):
+    exp, lab = _as_real(synth, tmp_path)
+    data = json.loads(exp.read_text(encoding="utf-8"))
+    win = next(b for b in data["buckets"].values() if b["type"] == "currentwindow")
+    win["events"][0]["data"]["title"] = "SAIP · possibly stuck"
+    exp.write_text(json.dumps(data), encoding="utf-8")
+    import_person(exp, lab, tmp_path / "real")
+    for rec in json.loads((tmp_path / "real" / "index.json").read_text(encoding="utf-8")):
+        evs = next(b for b in json.loads((tmp_path / "real" / rec["path"] / "aw-export.json").read_text(
+            encoding="utf-8"))["buckets"].values() if b["type"] == "currentwindow")["events"]
+        assert not any("SAIP" in e["data"].get("title", "") for e in evs)
