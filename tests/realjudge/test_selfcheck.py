@@ -96,3 +96,29 @@ def test_html_page_carries_the_moments_and_nothing_about_the_judges(tmp_path):
     assert data["moments"][0]["before"] == "weird </script> title"      # escaped, so it cannot end the script
     assert data["fields"] == list(S.FIELDS)
     assert "flagged" not in html and "stuck_score" not in html
+
+
+def test_rest_holds_every_unlabelled_judged_moment_once():
+    moments = [_moment(i) for i in range(1, 51)]
+    labels = [_label(i, "focused", False, False, {}) for i in range(1, 46)]     # m046..m050 never judged
+    done = {"m001", "m002", "m003"}
+    todo = [m.id for m in S.rest(moments, labels, done)]
+    expected = {f"m{i:03d}" for i in range(4, 46)} - set(S.PILOT_IDS)
+    assert set(todo) == expected and len(todo) == len(expected)
+    assert todo != sorted(todo)                                   # shuffled, halves mixed
+
+
+def test_read_sheets_merges_and_later_sheet_wins(tmp_path):
+    def sheet(name, rows):
+        p = tmp_path / name
+        with p.open("w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=S.FIELDS)
+            w.writeheader()
+            for r in rows:
+                w.writerow({"id": r[0], "when": "", "your_state": r[1], "need_help": r[2], "would_accept": r[3],
+                            "notes": ""})
+        return p
+    a = sheet("a.csv", [("m001", "focused", "n", "n"), ("m002", "stuck", "y", "y")])
+    b = sheet("b.csv", [("m002", "focused", "n", "n"), ("m003", "", "", "")])
+    got = S.read_sheets([a, b])
+    assert set(got) == {"m001", "m002"} and got["m002"]["state"] == "focused"

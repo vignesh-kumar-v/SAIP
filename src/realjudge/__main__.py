@@ -82,7 +82,11 @@ def _labels(a):
 
 def cmd_checksheet(a) -> int:
     _, labels = _labels(a)
-    sample = S.pick(read(Path(a.moments)), labels, a.n, a.seed)
+    if a.rest:
+        done = set(S.read_sheets(a.done.split(",")))
+        sample = S.rest(read(Path(a.moments)), labels, done, a.seed)
+    else:
+        sample = S.pick(read(Path(a.moments)), labels, a.n, a.seed)
     S.write_sheet(sample, Path(a.md), Path(a.sheet))
     html = Path(a.md).with_suffix(".html")
     S.write_html(sample, html, Path(a.sheet).name)
@@ -93,7 +97,7 @@ def cmd_checksheet(a) -> int:
 
 def cmd_checkscore(a) -> int:
     names, labels = _labels(a)
-    mine = S.read_sheet(Path(a.sheet))
+    mine = S.read_sheets(a.sheet.split(","))
     print(f"{len(mine)} moments labelled by you\n")
     print(S.report(S.score(mine, labels, names)))
     return 0
@@ -130,7 +134,8 @@ def cmd_score(a) -> int:
 
     g = load_settings(a.config).gate
     labels = SC.read_labels(Path(a.labels))
-    mine = S.read_sheet(Path(a.self_check)) if a.self_check and Path(a.self_check).exists() else None
+    sheets = [x for x in (a.self_check or "").split(",") if x and Path(x).exists()]
+    mine = S.read_sheets(sheets) if sheets else None
     text = SC.report(labels, M.read_rows(Path(a.model)), g, a.boot, mine)
     print(text)
     if a.out:
@@ -186,7 +191,7 @@ def main(argv=None) -> int:
     p = sub.add_parser("score", help="score both gates against the judges' labels")
     p.add_argument("--labels", default="data/my-aw/labels.jsonl")
     p.add_argument("--model", default="data/my-aw/model.jsonl")
-    p.add_argument("--self-check", default="data/my-aw/self-check-answers.csv", help="your own labels, if any")
+    p.add_argument("--self-check", default="data/my-aw/self-check-answers.csv", help="your own labels, if any (comma-separated sheets are merged)")
     p.add_argument("--config", help="settings file for the gate parameters (default: SAIP's usual lookup)")
     p.add_argument("--boot", type=int, default=2000, help="bootstrap resamples (0 to skip)")
     p.add_argument("--out", default="data/my-aw/results.txt")
@@ -203,6 +208,10 @@ def main(argv=None) -> int:
             p.add_argument("--md", default="data/my-aw/self-check.md")
             p.add_argument("--n", type=int, default=30)
             p.add_argument("--seed", type=int, default=5)
+            p.add_argument("--rest", action="store_true",
+                           help="every judged moment you have not labelled yet, instead of a sample of ~30")
+            p.add_argument("--done", default="data/my-aw/self-check-answers.csv",
+                           help="comma-separated sheets you already filled in (used with --rest)")
         p.set_defaults(fn=fn)
 
     a = ap.parse_args(argv)

@@ -40,6 +40,15 @@ def pick(moments: list[Moment], labels: list[dict], n: int = 30, seed: int = 5) 
     return [chosen[i] for i in rng.permutation(len(chosen))]
 
 
+def rest(moments: list[Moment], labels: list[dict], done: set[str], seed: int = 7) -> list[Moment]:
+    """Every judged moment not labelled yet (pilot moments left out), shuffled so the flagged and random halves
+    are mixed and stopping part way still leaves a fair sample."""
+    judged = {x["id"] for x in labels}
+    todo = [m for m in moments if m.id in judged and m.id not in done and m.id not in PILOT_IDS]
+    rng = np.random.default_rng(seed)
+    return [todo[i] for i in rng.permutation(len(todo))]
+
+
 def _when(m: Moment) -> str:
     return datetime.strptime(m.local, "%Y-%m-%d %H:%M:%S").strftime("%a %b %d, %I:%M %p")
 
@@ -112,6 +121,7 @@ _HTML = r"""<!DOCTYPE html>
 <body>
 <header>
   <h1>SAIP self-check</h1><div class="bar"><i id="bar"></i></div><span id="count"></span>
+  <button class="primary" id="next">Next unanswered</button>
   <button class="primary" id="download">Download answers (CSV)</button>
 </header>
 <main>
@@ -185,6 +195,11 @@ D.moments.forEach((m, i) => {
 });
 save();
 
+document.getElementById("next").onclick = () => {
+  const left = D.moments.filter(m => !complete(m.id));
+  if (left.length) document.getElementById(left[0].id).scrollIntoView({behavior: "smooth"});
+};
+
 document.getElementById("download").onclick = () => {
   const left = D.moments.filter(m => !complete(m.id));
   if (left.length && !confirm(left.length + " moments are not finished. Download anyway? (Unfinished ones are skipped when scoring.)")) {
@@ -217,6 +232,14 @@ def read_sheet(path: Path) -> dict[str, dict]:
             need, accept = _yes(row.get("need_help")), _yes(row.get("would_accept"))
             if state in STATES and need is not None and accept is not None:
                 out[row["id"]] = {"state": state, "need_help": need, "would_accept": accept, "positive": need and accept}
+    return out
+
+
+def read_sheets(paths) -> dict[str, dict]:
+    """Several sheets merged; a moment labelled in a later sheet replaces an earlier answer."""
+    out = {}
+    for path in paths:
+        out.update(read_sheet(Path(path)))
     return out
 
 

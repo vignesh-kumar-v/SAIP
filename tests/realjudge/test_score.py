@@ -24,6 +24,10 @@ def _data():
     return labels, rows
 
 
+def _mine(state, positive):
+    return {"state": state, "need_help": positive, "would_accept": positive, "positive": positive}
+
+
 def test_rows_drop_pilot_moments_and_map_labels():
     labels, rows = _data()
     out = SC.rows_for_compare(labels, rows)
@@ -43,7 +47,26 @@ def test_platt_is_fitted_without_the_day_it_scores():
 def test_report_runs_end_to_end():
     labels, rows = _data()
     text = SC.report(labels, rows, GateParams(), n_boot=50,
-                     mine={"m010": {"state": "stuck", "positive": True}, "m011": {"state": "focused", "positive": False}})
+                     mine={"m010": _mine("stuck", True), "m011": _mine("focused", False)})
     assert "PRISM gate, every tick" in text and "SAIP: trigger + state-aware gate" in text
     assert "Platt" in text and "Against your own labels" in text
     assert "classifier stuck score 1.000" in text
+
+
+def test_person_labels_become_the_truth_when_they_cover_every_moment():
+    labels, rows = _data()
+    judged = SC.rows_for_compare(labels, rows)
+    mine = {r["id"]: _mine("stuck" if r["id"] == "m001" else "focused", r["id"] == "m001") for r in judged}
+    own = SC.rows_for_compare(labels, rows, mine)
+    assert [r["id"] for r in own if r["state"] == "stuck"] == ["m001"]
+    text = SC.report(labels, rows, GateParams(), n_boot=50, mine=mine)
+    assert "TRUTH: the person's own labels" in text and "FOR COMPARISON: the judges' majority" in text
+
+
+def test_stuck_without_wanting_an_offer_is_not_a_positive():
+    labels, rows = _data()
+    judged = SC.rows_for_compare(labels, rows)
+    mine = {r["id"]: _mine("focused", False) for r in judged}
+    mine["m001"] = {"state": "stuck", "need_help": True, "would_accept": False, "positive": False}
+    own = SC.rows_for_compare(labels, rows, mine)
+    assert not any(r["state"] == "stuck" for r in own)
