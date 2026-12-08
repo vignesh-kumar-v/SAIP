@@ -45,7 +45,8 @@ def cmd_score(args) -> None:
 
 
 def cmd_evaluate(args) -> None:
-    users = {"dev": DEV_USERS, "test": TEST_USERS}[args.split]
+    # real = days imported with `python -m realdata import` (people 101 and up); nothing is tuned on them
+    users = {"dev": DEV_USERS, "test": TEST_USERS, "real": range(101, 1000)}[args.split]
     days, profile = load_days(Path(args.data), users, not args.no_hooks, args.window)
     report(days, profile, args.threshold)
 
@@ -64,7 +65,8 @@ def main() -> None:
 
     e = sub.add_parser("evaluate", parents=[common], help="check scores against the synthetic labels")
     e.add_argument("--data", default="data/synthetic")
-    e.add_argument("--split", choices=["dev", "test"], default="dev")
+    e.add_argument("--split", choices=["dev", "test", "real"], default="dev",
+                   help="real: imported real days (with --data data/real)")
     e.add_argument("--threshold", type=float, default=None)
     e.set_defaults(func=cmd_evaluate)
 

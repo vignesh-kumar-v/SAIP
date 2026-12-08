@@ -181,3 +181,24 @@ def test_saip_own_windows_are_always_blanked(synth, tmp_path):
         evs = next(b for b in json.loads((tmp_path / "real" / rec["path"] / "aw-export.json").read_text(
             encoding="utf-8"))["buckets"].values() if b["type"] == "currentwindow")["events"]
         assert not any("SAIP" in e["data"].get("title", "") for e in evs)
+
+
+def test_diagnostics_script_runs_on_imported_days(synth, tmp_path):
+    exp, lab = _as_real(synth, tmp_path)
+    import_person(exp, lab, tmp_path / "real")
+    rows = tmp_path / "rows.jsonl"
+    assert llm_main(["replay", "--mock", "--data", str(tmp_path / "real"), "--split", "real", "--all-ticks",
+                     "--stride", "300", "--max-assess", "200", "--calibration", str(tmp_path / "c.json"),
+                     "--out", str(rows)]) == 0
+    cal = tmp_path / "cal.json"
+    cal.write_text(json.dumps({"need": 1.0, "accept": 1.0, "need_fused": [1.0, 3.0, -2.0],
+                               "accept_fused": [1.0, 3.0, -2.0]}), encoding="utf-8")
+    out = subprocess.run([sys.executable, str(ROOT / "scripts" / "real_diagnostics.py"), str(rows), "--data",
+                          str(tmp_path / "real"), "--every", str(tmp_path / "c.json"), "--fused", str(cal)],
+                         capture_output=True, text=True, encoding="utf-8")
+    assert out.returncode == 0, out.stderr
+    for part in ("1. Ranking", "2. Where the stuck time was", "3. Coarse labels", "4. Same speaking budget"):
+        assert part in out.stdout
+    titles = [e["data"].get("title", "") for b in json.loads(exp.read_text(encoding="utf-8"))["buckets"].values()
+              if b["type"] == "currentwindow" for e in b["events"][:50]]
+    assert not any(t and t in out.stdout for t in titles if len(t) > 12)      # never prints a window title

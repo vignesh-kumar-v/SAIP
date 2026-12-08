@@ -332,10 +332,13 @@ src/
   classifier/   the stuck score: loader, app categories, features, scorer, evaluation, weights.json
   llm/          the model side: client, prompts, probes, calibration, the gate, offers, chat, privacy, config
   saip/         the app: command line, setup, live loop, API server, tray, platform adapters, hooks, chat tools
+  realdata/     real ActivityWatch days with the person's own labels, for the real-data study
 frontend/       the dashboard (Vite, React, TypeScript, Tailwind); its build is committed in src/saip/ui/dist
 tests/          mirrors src/
-docs/           the roadmap, the gate's formulas, and notes for trying the dashboard and tray (UI_SETUP.md)
-scripts/        generate_dataset.py
+docs/           the roadmap, the gate's formulas, notes for the dashboard and tray (UI_SETUP.md), and every
+                evaluation (start at Evaluation_Summary.md)
+tools/          label.html: label your own days, offline
+scripts/        generate_dataset.py, real_diagnostics.py
 private.example.toml   every setting, with comments
 ```
 
@@ -424,6 +427,9 @@ end-to-end testing. Phases 1 to 4 are built. Phase 5 (using it for real and tuni
 - A small local model (for example a 9B one) with tools will sometimes pick the wrong tool or skip one it needed.
   Approval and the limits above keep that harmless, but answers will vary.
 - Web search through DuckDuckGo uses its public HTML page, which is unofficial and can change or rate-limit.
-- Evaluation numbers come from synthetic data. Nothing here shows how well SAIP works for real people yet.
+- On synthetic people SAIP's gate beats PRISM's; on one person's real, self-labelled days nothing detected being
+  stuck much better than chance. See [docs/Evaluation_Summary.md](docs/Evaluation_Summary.md).
+- On Windows, ActivityWatch records browser tabs without their URL, so the stuck score cannot tell coding in a
+  browser notebook from watching a video or chatting with an AI. Browser-centred work is largely invisible to it.
 - `aw-buckets-export.json` (a real ActivityWatch export) is git-ignored on purpose: it is personal data. Put your own
   in the repo root and it stays out of git.
