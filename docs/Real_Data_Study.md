@@ -198,3 +198,11 @@ python -m realdata import --export P1/aw-buckets-export.json --labels P1/saip-la
 
 The older days are scored with the same commands as the main days, with `--data data/real-older`, and reported in a
 separate table.
+
+
+## Amendment 2: one participant (7 December 2026, before any scoring)
+
+Only P1's labels were complete in time, so the real-data analysis covers P1 alone: the main days (2, 3 and 4
+December) and, separately, the older day (17 November). This was decided because of the deadline, before any real
+day was scored. Labels from other participants that arrive later are not added to these results. With one person,
+the results are a single-participant case study and are reported as such.
