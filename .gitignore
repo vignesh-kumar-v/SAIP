@@ -18,3 +18,6 @@ private.toml
 
 # local reference clone of thunlp/ProactiveAgent (not part of this project)
 /ProactiveAgent/
+
+# Real-data study: participants' labels files (personal: when they worked and were stuck). Never commit.
+saip-labels-*.json

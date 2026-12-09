@@ -44,7 +44,8 @@ def load_rows(path: str | Path) -> list[dict]:
 class Ticks:
     """The stored ticks as arrays: label, stuck score, trigger, calibrated probabilities, and the day each is from."""
 
-    def __init__(self, rows: list[dict], temps: dict, saip_temps: dict | None = None, trigger_scale: float = 1.0):
+    def __init__(self, rows: list[dict], temps: dict, saip_temps: dict | None = None, trigger_scale: float = 1.0,
+                 fused_temps: dict | None = None, block_minutes: float | None = None):
         self.n = len(rows)
         self.stuck = np.array([r["state"] == "stuck" for r in rows], dtype=bool)
         self.flow = np.array([r["state"] == "flow" for r in rows], dtype=bool)
@@ -61,15 +62,27 @@ class Ticks:
         self.p_need_raw = np.array([r["p_need_raw"] for r in rows], dtype=float)
         self.trigger_scale = trigger_scale
         self.triggered = self.s >= self.theta * trigger_scale        # < 1 lowers the trigger: more ticks reach the model
-        self.day = np.array([f'{r["user"]}:{int(r["t"] // 86400)}' for r in rows])     # resampling unit
+        # resampling unit for the intervals: a user-day by default; with block_minutes, blocks of that length (few
+        # real people make few days, so their intervals resample shorter blocks instead: see Real_Data_Study.md)
+        unit = 86400.0 if not block_minutes else 60.0 * block_minutes
+        self.block_minutes = block_minutes
+        self.day = np.array([f'{r["user"]}:{int(r["t"] // unit)}' for r in rows])
+        # SAIP with the stuck score fused into the calibration: asks the model at every tick, no hard trigger
+        self.fused_temps = fused_temps
+        if fused_temps:
+            self.p_need_fused = np.array([apply(r["p_need_raw"], fused_temps, "need", s=r["stuck_score"])
+                                          for r in rows], dtype=float)
+            self.p_accept_fused = np.array([apply(r["p_accept_raw"], fused_temps, "accept", s=r["stuck_score"])
+                                            for r in rows], dtype=float)
 
     @property
     def has_untriggered(self) -> bool:
         return bool((~self.triggered).any())
 
 
-def gate_speaks(t: Ticks, g: GateParams, saip: bool = False) -> np.ndarray:
-    need, accept = (t.p_need_saip, t.p_accept_saip) if saip else (t.p_need, t.p_accept)
+def gate_speaks(t: Ticks, g: GateParams, saip: bool = False, fused: bool = False) -> np.ndarray:
+    need, accept = ((t.p_need_fused, t.p_accept_fused) if fused else
+                    (t.p_need_saip, t.p_accept_saip) if saip else (t.p_need, t.p_accept))
     return np.array([decide(t.s[i], need[i], accept[i], g).action == SPEAK for i in range(t.n)], dtype=bool)
 
 
@@ -84,7 +97,12 @@ def systems(t: Ticks, g: GateParams) -> dict:
         "  PRISM gate behind the trigger": gate_speaks(t, fixed_g, saip=True) & t.triggered,
         "fixed cut p_accept >= 0.5": t.p_accept >= 0.5,
         "always speak": np.ones(t.n, dtype=bool),
-    }
+    } | ({FUSED: gate_speaks(t, g, fused=True), FUSED_FIXED: gate_speaks(t, fixed_g, fused=True)}
+         if t.fused_temps else {})
+
+
+FUSED = "SAIP fused"                     # the stuck score inside the probability, state-aware costs, no hard trigger
+FUSED_FIXED = "  SAIP fused, fixed costs"
 
 
 def metrics(spoke: np.ndarray, t: Ticks, idx: np.ndarray | None = None) -> dict:
@@ -122,7 +140,9 @@ def at_recall(name: str, t: Ticks, g: GateParams, target: float) -> tuple[float,
     Without matching recall a gate that simply speaks less looks better on false alarms and worse on recall, and
     the comparison says nothing (docs/State_Aware_Interruption_Formulas.md, section 7).
     """
-    for m0 in np.geomspace(0.05, 200.0, 97):
+    # the original grid (0.05 to 2000), with lower values in front for gates that overshoot the target at 0.05; a
+    # search that first succeeded above 0.05 gives the same answer as before, so earlier reports reproduce exactly
+    for m0 in np.concatenate([np.geomspace(0.001, 0.05, 30, endpoint=False), np.geomspace(0.05, 2000.0, 121)]):
         m = metrics(systems(t, replace(g, c0=1.0, m0=float(m0)))[name], t)
         if m["recall"] >= target:
             return float(m0), m
@@ -138,14 +158,70 @@ def _table(rows: list[tuple[str, dict]]) -> list[str]:
     return out
 
 
+UNIT = "user-days"        # set by report(): what the intervals resample
+
+
+def _ci_lines(ci: dict, what: str) -> list[str]:
+    return [f"   {what}, 95% interval over resampled {UNIT}:"] + [
+        f"     {label:32s}{lo:+.1%} to {hi:+.1%}" for label, (lo, hi) in
+        (("F1", ci["f1"]), ("precision", (-ci["false_alarm"][1], -ci["false_alarm"][0])),
+         ("flow ticks interrupted", ci["flow_interrupted"]))]
+
+
+def classifier_at_recall(t: Ticks, target: float) -> tuple[float, np.ndarray] | None:
+    """The classifier alone, no model: speak when the stuck score reaches a threshold, the highest that gives the
+    target recall. The baseline that says whether the model earns its place."""
+    for th in np.unique(t.s)[::-1]:
+        spoke = t.s >= th
+        if metrics(spoke, t)["recall"] >= target:
+            return float(th), spoke
+    return None
+
+
+CLASSIFIER = "classifier alone"
+
+
+def fused_section(t: Ticks, g: GateParams, n_boot: int) -> list[str]:
+    """SAIP with the stuck score fused into its calibration against PRISM's gate, each tuned to the same recall."""
+    a = "PRISM gate, every tick"
+    out = ["", "4. SAIP with the stuck score fused into the calibration (no hard trigger), against PRISM's gate",
+           f"   calibration: {describe(t.fused_temps)}",
+           f"   ranking of stuck ticks (AUROC): fused p_need {auroc(t.p_need_fused, t.stuck):.3f}   "
+           f"model alone {auroc(t.p_need_raw, t.stuck):.3f}   classifier alone {auroc(t.s, t.stuck):.3f}"]
+    for target in FUSED_RECALLS:
+        out.append(f"   matched recall {target:.0%} (each system's miss cost tuned until it reaches it)")
+        hits = {n: at_recall(n, t, g, target) for n in (a, FUSED, FUSED_FIXED)}
+        clf = classifier_at_recall(t, target)
+        out += _table([(f"{n.strip()} (m0={h[0]:.2g})"[:34], h[1]) for n, h in hits.items() if h]
+                      + ([(f"{CLASSIFIER} (s>={clf[0]:.2f})"[:34], metrics(clf[1], t))] if clf else []))
+        out += [f"  {n.strip():34s} never reaches {target:.0%}" for n, h in hits.items() if not h]
+        if n_boot and hits[FUSED]:
+            spoke = lambda n: systems(t, replace(g, c0=1.0, m0=hits[n][0]))[n]
+            if hits[a]:
+                out += _ci_lines(bootstrap(spoke(a), spoke(FUSED), t, n_boot), "SAIP fused minus PRISM")
+            if clf:
+                out += _ci_lines(bootstrap(clf[1], spoke(FUSED), t, n_boot), "SAIP fused minus the classifier alone")
+            if hits[FUSED_FIXED]:
+                out += _ci_lines(bootstrap(spoke(FUSED_FIXED), spoke(FUSED), t, n_boot),
+                                 "state-aware minus fixed costs (both fused)")
+    return out
+
+
+FUSED_RECALLS = (0.3, 0.5, 0.8)
+
+
 def report(rows: list[dict], g: GateParams, temps: dict, n_boot: int = 2000, saip_temps: dict | None = None,
-           trigger_scale: float = 1.0) -> str:
+           trigger_scale: float = 1.0, fused_temps: dict | None = None, block_minutes: float | None = None) -> str:
     if not rows:
         return "No rows: run `python -m llm replay --all-ticks --out rows.jsonl` first."
-    t = Ticks(rows, temps, saip_temps, trigger_scale)
+    global UNIT
+    UNIT = f"{block_minutes:g}-minute blocks" if block_minutes else "user-days"
+    t = Ticks(rows, temps, saip_temps, trigger_scale, fused_temps, block_minutes)
     prompts_used = sorted({r.get("prompt", "default") + (" + titles" if r.get("titles") else "") for r in rows})
     lines = [f"ticks: {t.n}   stuck: {t.stuck.mean():.1%}   flow: {t.flow.mean():.1%}   "
-             f"above the classifier's trigger: {t.triggered.mean():.1%}   user-days: {len(np.unique(t.day))}",
+             f"above the classifier's trigger: {t.triggered.mean():.1%}   user-days: "
+             f"{len({(r['user'], int(r['t'] // 86400)) for r in rows})}"
+             + (f"   resampled as {len(np.unique(t.day))} {UNIT}" if block_minutes else ""),
              f"prompt: {', '.join(prompts_used)}   trigger: {trigger_scale:g} x the classifier's threshold",
              f"ranking of stuck ticks (AUROC, every tick): classifier {auroc(t.s, t.stuck):.3f}   "
              f"model p_need {auroc(t.p_need_raw, t.stuck):.3f}",
@@ -168,7 +244,7 @@ def report(rows: list[dict], g: GateParams, temps: dict, n_boot: int = 2000, sai
     a, b = "PRISM gate, every tick", "SAIP: trigger + state-aware gate"
     if n_boot:
         ci = bootstrap(sys_now[a], sys_now[b], t, n_boot)
-        lines += ["", f"   SAIP minus PRISM, 95% interval over {len(np.unique(t.day))} resampled user-days ({n_boot} resamples):"]
+        lines += ["", f"   SAIP minus PRISM, 95% interval over {len(np.unique(t.day))} resampled {UNIT} ({n_boot} resamples):"]
         lines += [f"     {label:32s}{lo:+.1%} to {hi:+.1%}" for label, (lo, hi) in
                   (("F1", ci["f1"]), ("false-alarm (share of offers)", ci["false_alarm"]),
                    ("flow ticks interrupted", ci["flow_interrupted"]))]
@@ -186,7 +262,7 @@ def report(rows: list[dict], g: GateParams, temps: dict, n_boot: int = 2000, sai
     if hit and n_boot:
         matched = systems(t, replace(g, c0=1.0, m0=hit[0]))[a]
         ci = bootstrap(matched, sys_now[b], t, n_boot)
-        lines += [f"   SAIP minus PRISM at this matched recall, 95% interval over resampled user-days:"]
+        lines += [f"   SAIP minus PRISM at this matched recall, 95% interval over resampled {UNIT}:"]
         lines += [f"     {label:32s}{lo:+.1%} to {hi:+.1%}" for label, (lo, hi) in
                   (("F1", ci["f1"]), ("false-alarm (share of offers)", ci["false_alarm"]),
                    ("flow ticks interrupted", ci["flow_interrupted"]))]
@@ -200,6 +276,8 @@ def report(rows: list[dict], g: GateParams, temps: dict, n_boot: int = 2000, sai
             else:
                 found.append((f"{name} (m0={hit[0]:.2g})"[:34], hit[1]))
         lines += (_table(found) if found else []) + missed
+    if t.fused_temps:
+        lines += fused_section(t, g, n_boot)
     lines += ["", "false-alarm = FP / (TP + FP), ProactiveBench's and PRISM's definition (1 - precision).",
               "flow hit = share of ticks labelled flow at which the system spoke.",
               "Positive = the generator's stuck label. Our own generator made both the data and the labels, so this",
@@ -216,6 +294,10 @@ def main(argv=None) -> int:
                                                "--all-ticks), used for the systems behind SAIP's trigger")
     ap.add_argument("--config", help="path to private.toml (for the gate's costs)")
     ap.add_argument("--bootstrap", type=int, default=2000, help="resamples for the intervals (0 to skip)")
+    ap.add_argument("--fused-calibration", help="a calibration fitted with `llm fit --method fused` on dev rows: adds "
+                                                "SAIP with the stuck score in its probability (section 4)")
+    ap.add_argument("--block-minutes", type=float, help="resample blocks of this many minutes instead of user-days "
+                                                         "for the intervals (real data: 30, see Real_Data_Study.md)")
     ap.add_argument("--trigger-scale", type=float, default=1.0,
                     help="multiply the classifier's trigger (e.g. 0.7 lets more ticks reach the model; needs --all-ticks rows)")
     a = ap.parse_args(argv)
@@ -226,7 +308,13 @@ def main(argv=None) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 2
     saip = load_temperatures(a.saip_calibration) if a.saip_calibration else None
-    print(report(rows, load_settings(a.config).gate, load_temperatures(cal), a.bootstrap, saip, a.trigger_scale))
+    fused = load_temperatures(Path(a.fused_calibration)) if a.fused_calibration else None
+    if a.fused_calibration and (not Path(a.fused_calibration).is_file() or "need_fused" not in fused):
+        print(f"error: {a.fused_calibration} is not a fused calibration (make one with `llm fit --method fused`)",
+              file=sys.stderr)
+        return 2
+    print(report(rows, load_settings(a.config).gate, load_temperatures(cal), a.bootstrap, saip, a.trigger_scale,
+                 fused, a.block_minutes))
     return 0
 
 

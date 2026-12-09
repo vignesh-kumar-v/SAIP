@@ -140,3 +140,88 @@ reasoning_effort = "none"
 
 No key is needed on `localhost`. Download the `.jsonl` files at the end (Colab's disk is wiped when the session
 ends), then do steps 2 and 3 on the laptop: they need no model.
+
+---
+
+# Round 2: putting the user's state into the probability
+
+## Why a second round
+
+The first test (above) found that window titles make the model rank stuck moments better than the classifier
+(0.881 against 0.778 on the test people), and that Platt scaling fixes the model's timidity on ProactiveBench's
+annotated moments. It also found that SAIP's state-aware **costs** did not beat PRISM's fixed costs at matched recall,
+and that the hard trigger now holds SAIP back: it passes only 43% of stuck ticks to a model that ranks better than it.
+
+Round 2 changes how the state signal is used, not the data. The test people of round 1 have now been seen, so round
+2 is judged on **new people (21 to 30)** that nobody has fitted or looked at.
+
+## The change: fused calibration
+
+Instead of a hard trigger in front of the model and costs that move with the stuck score, the stuck score goes into
+the calibration as a second input:
+
+    p_cal = sigmoid(w * logit(p_model) + v * s + b)        fitted on the dev people (`llm fit --method fused`)
+
+The model's answer and the classifier's score are two kinds of evidence (what is on the screen; how the person
+behaves), and one logistic regression weighs them. The gate is unchanged. The model is asked at every sampled tick.
+
+**Dev results, cross-validated leave-one-person-out** (titles on; `docs` numbers, not for the headline):
+
+| Matched recall | System | Offers | Precision | Flow ticks interrupted |
+|---|---|---|---|---|
+| 50% | PRISM's gate (Platt, every tick) | 95 | 52.6% | 5.1% |
+| 50% | SAIP fused | 69 | 71.0% | 1.5% |
+| 80% | PRISM's gate (Platt, every tick) | 320 | 24.1% | 29.6% |
+| 80% | SAIP fused | 240 | 32.1% | 19.7% |
+
+Without titles the gap was larger (at 50% recall: 38.6% of flow ticks interrupted by PRISM's gate, 3.3% by SAIP
+fused). The ranking (AUROC) of the fused probability was 0.893 against 0.870 for the model alone and 0.854 for the
+classifier alone.
+
+**What did not help:** with the stuck score inside the probability, the state-aware cost slopes made no difference
+(every alpha from 0 to 3.3 and beta from 0 to 1.4 gave flow interruptions within 1 point at matched recall). The
+state signal helps as evidence, not as a cost multiplier. The slopes stay at their defaults and fixed costs are
+reported beside them as an ablation.
+
+## The rule for the fresh test (fixed before any fresh result is seen)
+
+Calibrations come from the dev rows of round 1 and are not changed after this point:
+
+| File | Fitted with | Used for |
+|---|---|---|
+| `titles_every.json` | `llm fit dev_titles.jsonl` (Platt, every tick) | PRISM's gate, titles |
+| `titles_behind.json` | `llm fit dev_titles.jsonl --triggered-only` | SAIP with trigger (round 1), titles |
+| `titles_fused.json` | `llm fit dev_titles.jsonl --method fused` | SAIP fused, titles |
+| `default_every.json`, `default_behind.json`, `default_fused.json` | the same, from `dev_default.jsonl` | no titles |
+
+**Primary comparison.** Titles on, fresh people. SAIP fused (default costs and slopes) against PRISM's gate (Platt,
+every tick), each tuned to the same recall, at **50% and 80% recall**. SAIP fused is better if, at both recalls, the
+95% interval over resampled user-days for **flow ticks interrupted** lies below zero and the one for **precision**
+lies above zero. Anything else is reported as it comes out.
+
+**Secondary.**
+1. The same comparison without titles (the private setting: no window titles leave the machine).
+2. AUROC of the fused probability against the model alone and the classifier alone.
+3. Ablation: state-aware against fixed costs, both on the fused probability (expected: no difference).
+4. Round 1's systems on the same fresh people, for continuity.
+
+**Fairness.** PRISM's gate gets its best version: Platt scaling fitted on every dev tick. Both systems see the same
+model answers and the same miss-cost search. The only difference is whether the stuck score enters the probability.
+
+**Limits that stay true.** Synthetic people and labels; one model; no acceptance label (p_accept is fitted on the
+stuck label). SAIP fused asks the model at every sampled tick, which in the live app means a model call on a timer
+rather than only past the trigger: more calls, which a local model makes affordable.
+
+## Runs (about 1 hour of GPU)
+
+```
+python scripts/generate_dataset.py --users 30          # people 1-20 come out byte-identical; adds 21-30
+python -m llm fit dev_titles.jsonl  --out titles_fused.json  --method fused
+python -m llm fit dev_default.jsonl --out default_every.json
+python -m llm fit dev_default.jsonl --out default_behind.json --triggered-only
+python -m llm fit dev_default.jsonl --out default_fused.json --method fused
+python -m llm replay --split fresh --all-ticks --max-assess 1000 --out fresh_titles.jsonl  --calibration scratch.json --resume --titles
+python -m llm replay --split fresh --all-ticks --max-assess 1000 --out fresh_default.jsonl --calibration scratch.json --resume
+python -m llm.compare fresh_titles.jsonl  --calibration titles_every.json  --saip-calibration titles_behind.json  --fused-calibration titles_fused.json
+python -m llm.compare fresh_default.jsonl --calibration default_every.json --saip-calibration default_behind.json --fused-calibration default_fused.json
+```

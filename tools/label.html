@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SAIP: label your day</title>
+<style>
+  :root {
+    --ink: #1d2433; --ink-2: #4a5468; --ink-3: #7a8496; --line: #dde2ea; --paper: #ffffff; --wash: #f4f6f9;
+    --stuck: #d9480f; --stuck-bg: #fff0e6; --focus: #1c7c54; --focus-bg: #e6f5ee; --sel: #2f5fd0; --sel-bg: #e8eefc;
+    --afk: #c9ced8;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ink);
+         background: var(--wash); }
+  header { background: var(--paper); border-bottom: 1px solid var(--line); padding: 14px 24px; }
+  h1 { font-size: 18px; margin: 0 0 2px; }
+  header p { margin: 0; color: var(--ink-2); max-width: 80ch; }
+  main { display: grid; grid-template-columns: 320px 1fr; gap: 20px; padding: 20px 24px; align-items: start; }
+  aside { position: sticky; top: 12px; display: grid; gap: 14px; }
+  .card { background: var(--paper); border: 1px solid var(--line); border-radius: 8px; padding: 14px; }
+  .card h2 { font-size: 14px; margin: 0 0 8px; }
+  label.f { display: block; font-size: 12px; color: var(--ink-2); margin: 8px 0 3px; }
+  input[type=text], select { width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px;
+                             font: inherit; }
+  button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--paper);
+           cursor: pointer; }
+  button:hover { border-color: var(--ink-3); }
+  button:focus-visible, input:focus-visible, select:focus-visible, .row:focus-visible { outline: 2px solid var(--sel); outline-offset: 1px; }
+  button.stuck { background: var(--stuck); color: #fff; border-color: var(--stuck); }
+  button.focus { background: var(--focus); color: #fff; border-color: var(--focus); }
+  button.primary { background: var(--ink); color: #fff; border-color: var(--ink); }
+  button:disabled { opacity: .45; cursor: default; }
+  .btns { display: flex; flex-wrap: wrap; gap: 6px; }
+  .defs dt { font-weight: 600; margin-top: 6px; }
+  .defs dd { margin: 0; color: var(--ink-2); }
+  .muted { color: var(--ink-3); font-size: 12px; }
+  .status { font-size: 12px; color: var(--ink-2); min-height: 1.4em; }
+  .warn { color: var(--stuck); }
+  #day { background: var(--paper); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  #dayhead { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 14px;
+             border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  #dayhead strong { font-size: 15px; }
+  .legend { display: flex; gap: 12px; font-size: 12px; color: var(--ink-2); }
+  .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: -1px; margin-right: 4px; }
+  #rows { user-select: none; }
+  .row { display: grid; grid-template-columns: 64px 74px 1fr 92px; gap: 10px; align-items: center;
+         padding: 3px 14px; border-bottom: 1px solid #f0f2f6; cursor: pointer; min-height: 30px; }
+  .row:hover { background: #fafbfd; }
+  .row .t { font-variant-numeric: tabular-nums; color: var(--ink-2); font-size: 12px; }
+  .row .bar { height: 8px; border-radius: 4px; background: var(--afk); overflow: hidden; }
+  .row .bar i { display: block; height: 100%; background: var(--ink-2); }
+  .row .what { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 13px; }
+  .row .what b { font-weight: 600; }
+  .row .what span { color: var(--ink-3); }
+  .row .lab { font-size: 12px; font-weight: 600; text-align: right; }
+  .row.idle .what { color: var(--ink-3); font-style: italic; }
+  .row.s-stuck { background: var(--stuck-bg); } .row.s-stuck .lab { color: var(--stuck); }
+  .row.s-focused { background: var(--focus-bg); } .row.s-focused .lab { color: var(--focus); }
+  .row.sel { box-shadow: inset 4px 0 0 var(--sel); background: var(--sel-bg); }
+  #foot { padding: 12px 14px; border-top: 1px solid var(--line); background: #fbfcfd; }
+  #empty { padding: 40px; text-align: center; color: var(--ink-2); }
+  .kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px;
+         padding: 0 4px; }
+  .hide-titles .row .what span { visibility: hidden; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } aside { position: static; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Label your day</h1>
+  <p>Mark when you were stuck, and when you were focused, from your own ActivityWatch history. Everything stays in
+     this browser tab: the file is read on your computer and nothing is sent anywhere.</p>
+</header>
+<main>
+  <aside>
+    <section class="card">
+      <h2>1. Load</h2>
+      <label class="f" for="pid">Your participant code (P1, P2, ... never your name)</label>
+      <input type="text" id="pid" placeholder="P1" maxlength="8">
+      <label class="f" for="file">ActivityWatch export (aw-buckets-export.json)</label>
+      <input type="file" id="file" accept=".json,application/json">
+      <label class="f" for="prev">Continue an earlier labels file (optional)</label>
+      <input type="file" id="prev" accept=".json,application/json">
+      <p class="status" id="loadstatus"></p>
+    </section>
+    <section class="card">
+      <h2>2. Pick a day</h2>
+      <select id="date" disabled><option>Load an export first</option></select>
+      <label class="f" for="bin">Row length</label>
+      <select id="bin"><option value="2">2 minutes</option><option value="5" selected>5 minutes</option></select>
+      <label class="f"><input type="checkbox" id="hidetitles"> Hide window titles (for screen sharing)</label>
+    </section>
+    <section class="card">
+      <h2>3. Mark</h2>
+      <p class="muted">Click a row, then shift-click (or drag) to the last row of the stretch. Then:</p>
+      <div class="btns">
+        <button class="stuck" id="bStuck" disabled>Stuck <span class="kbd">S</span></button>
+        <button class="focus" id="bFocus" disabled>Focused <span class="kbd">F</span></button>
+        <button id="bClear" disabled>Clear <span class="kbd">C</span></button>
+      </div>
+      <dl class="defs">
+        <dt>Stuck</dt>
+        <dd>You were trying to make progress on something and weren't, for about two minutes or more: repeating
+            attempts, hunting for a fix, rereading the same thing, or unsure what to do next.</dd>
+        <dt>Focused</dt>
+        <dd>You were making steady progress and would not have wanted to be interrupted.</dd>
+        <dt>Leave unmarked</dt>
+        <dd>Everything else: routine work you'd not mind being interrupted in, breaks, browsing, messages.</dd>
+      </dl>
+      <p class="muted">Mark from memory of what you were doing. If you can't remember a stretch, leave it unmarked.</p>
+    </section>
+    <section class="card">
+      <h2>4. Save</h2>
+      <button class="primary" id="bSave" disabled>Download labels file</button>
+      <p class="status" id="savestatus"></p>
+    </section>
+  </aside>
+  <section id="day">
+    <div id="empty">Load your ActivityWatch export to start.</div>
+  </section>
+</main>
+<script>
+"use strict";
+const S = { buckets: null, days: {}, labels: {}, date: null, bin: 5, rows: [], anchor: null, sel: null, dragging: false };
+const $ = id => document.getElementById(id);
+const MIN = 60000;
+
+function fmtTime(ms) { const d = new Date(ms); return d.toTimeString().slice(0, 5); }
+function localDate(ms) { const d = new Date(ms); return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0"); }
+function dayStart(date) { const [y, m, d] = date.split("-").map(Number); return new Date(y, m - 1, d).getTime(); }
+function tzOffsetFor(date) { return -new Date(dayStart(date) + 12 * 3600 * 1000).getTimezoneOffset(); }
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+function storeKey() { return "saip-labels:" + ($("pid").value.trim() || "anon"); }
+function save() { try { localStorage.setItem(storeKey(), JSON.stringify(S.labels)); } catch (e) { /* storage off: the download still works */ } }
+function restore() {
+  try { const v = localStorage.getItem(storeKey()); if (v) S.labels = Object.assign(JSON.parse(v), S.labels); } catch (e) {}
+}
+
+function parseExport(text) {
+  const data = JSON.parse(text);
+  if (!data.buckets) throw new Error("this file has no 'buckets': is it an ActivityWatch export?");
+  const win = [], afk = [];
+  let hasInput = false;
+  for (const b of Object.values(data.buckets)) {
+    const ev = (b.events || []).map(e => ({ t: Date.parse(e.timestamp), d: Number(e.duration) * 1000, data: e.data || {} }));
+    if (b.type === "currentwindow") win.push(...ev);
+    else if (b.type === "afkstatus") afk.push(...ev);
+    else if (b.type === "os.hid.input" && ev.length) hasInput = true;
+  }
+  if (!win.length) throw new Error("no window events in this export");
+  win.sort((a, b) => a.t - b.t); afk.sort((a, b) => a.t - b.t);
+  return { win, afk, hasInput };
+}
+
+function indexDays() {
+  const days = {};
+  for (const e of S.buckets.afk) {
+    if (e.data.status !== "not-afk") continue;
+    const k = localDate(e.t);
+    days[k] = (days[k] || 0) + e.d;
+  }
+  if (!Object.keys(days).length) for (const e of S.buckets.win) { const k = localDate(e.t); days[k] = (days[k] || 0) + e.d; }
+  S.days = days;
+  const dates = Object.keys(days).sort().reverse();
+  const sel = $("date");
+  sel.innerHTML = dates.map(d => {
+    const h = (days[d] / 3600000).toFixed(1), done = S.labels[d] && S.labels[d].reviewed ? "  (reviewed)" : "";
+    return `<option value="${d}">${d}  ·  ${h} h active${done}</option>`;
+  }).join("");
+  sel.disabled = !dates.length;
+  if (dates.length) { S.date = dates[0]; sel.value = S.date; render(); }
+}
+
+function activeSpan(date) {
+  const a = dayStart(date), b = a + 24 * 3600 * 1000;
+  let lo = Infinity, hi = -Infinity;
+  const src = S.buckets.afk.some(e => e.data.status === "not-afk") ? S.buckets.afk.filter(e => e.data.status === "not-afk") : S.buckets.win;
+  for (const e of src) {
+    const s = Math.max(e.t, a), f = Math.min(e.t + e.d, b);
+    if (f > s) { lo = Math.min(lo, s); hi = Math.max(hi, f); }
+  }
+  return lo < hi ? [lo, hi] : null;
+}
+
+function buildRows() {
+  const span = activeSpan(S.date);
+  if (!span) return [];
+  const binMs = S.bin * MIN;
+  const start = Math.floor(span[0] / binMs) * binMs, end = Math.ceil(span[1] / binMs) * binMs;
+  const n = Math.round((end - start) / binMs);
+  const rows = Array.from({ length: n }, (_, i) => ({ a: start + i * binMs, b: start + (i + 1) * binMs, active: 0, apps: {}, titles: {} }));
+  const add = (list, fn) => {
+    for (const e of list) {
+      const s = Math.max(e.t, start), f = Math.min(e.t + e.d, end);
+      if (f <= s) continue;
+      for (let i = Math.floor((s - start) / binMs); i < n && rows[i].a < f; i++) {
+        const ov = Math.min(f, rows[i].b) - Math.max(s, rows[i].a);
+        if (ov > 0) fn(rows[i], e, ov);
+      }
+    }
+  };
+  add(S.buckets.afk.filter(e => e.data.status === "not-afk"), (r, e, ov) => { r.active += ov; });
+  add(S.buckets.win, (r, e, ov) => {
+    const app = e.data.app || "?"; r.apps[app] = (r.apps[app] || 0) + ov;
+    const t = (e.data.title || "").trim(); if (t) r.titles[t] = (r.titles[t] || 0) + ov;
+  });
+  return rows;
+}
+
+function stateAt(ms) {
+  const day = S.labels[S.date];
+  if (!day) return null;
+  for (const iv of day.intervals) if (Date.parse(iv.start) <= ms && ms < Date.parse(iv.end)) return iv.state;
+  return null;
+}
+
+function render() {
+  S.rows = buildRows();
+  S.sel = null; S.anchor = null; updateButtons();
+  const host = $("day");
+  if (!S.rows.length) { host.innerHTML = `<div id="empty">No activity recorded on ${esc(S.date)}.</div>`; return; }
+  const day = S.labels[S.date] || { reviewed: false, intervals: [] };
+  const top = (o, k) => Object.entries(o).sort((x, y) => y[1] - x[1]).slice(0, k);
+  const binMs = S.bin * MIN;
+  const html = S.rows.map((r, i) => {
+    const frac = Math.min(1, r.active / binMs);
+    const apps = top(r.apps, 2).map(([a]) => `<b>${esc(a)}</b>`).join(", ");
+    const titles = top(r.titles, 2).map(([t]) => esc(t.length > 70 ? t.slice(0, 69) + "…" : t)).join("  |  ");
+    const idle = frac < 0.1;
+    const st = stateAt(r.a + binMs / 2);
+    return `<div class="row${idle ? " idle" : ""}${st ? " s-" + st : ""}" data-i="${i}" tabindex="-1">
+      <div class="t">${fmtTime(r.a)}</div>
+      <div class="bar" title="active ${Math.round(frac * 100)}% of this row"><i style="width:${(frac * 100).toFixed(0)}%"></i></div>
+      <div class="what">${idle ? "away" : apps + (titles ? `  <span>${titles}</span>` : "")}</div>
+      <div class="lab">${st === "stuck" ? "Stuck" : st === "focused" ? "Focused" : ""}</div></div>`;
+  }).join("");
+  const stuckMin = day.intervals.filter(x => x.state === "stuck").reduce((s, x) => s + (Date.parse(x.end) - Date.parse(x.start)) / MIN, 0);
+  const focMin = day.intervals.filter(x => x.state === "focused").reduce((s, x) => s + (Date.parse(x.end) - Date.parse(x.start)) / MIN, 0);
+  host.innerHTML = `
+    <div id="dayhead">
+      <div><strong>${esc(S.date)}</strong> <span class="muted">${fmtTime(S.rows[0].a)} to ${fmtTime(S.rows[S.rows.length - 1].b)}
+        · stuck ${Math.round(stuckMin)} min · focused ${Math.round(focMin)} min</span></div>
+      <div class="legend"><span><i class="sw" style="background:var(--ink-2)"></i>active</span>
+        <span><i class="sw" style="background:var(--afk)"></i>away</span>
+        <span><i class="sw" style="background:var(--stuck)"></i>stuck</span>
+        <span><i class="sw" style="background:var(--focus)"></i>focused</span></div>
+    </div>
+    <div id="rows">${html}</div>
+    <div id="foot"><label><input type="checkbox" id="reviewed" ${day.reviewed ? "checked" : ""}>
+      I have gone through this whole day and marked <b>every</b> time I was stuck.</label>
+      <div class="muted">Only reviewed days are used: unmarked time on a reviewed day counts as "not stuck".</div></div>`;
+  $("reviewed").onchange = e => { ensureDay().reviewed = e.target.checked; save(); refreshDateList(); setDirty(); };
+  const rowsEl = $("rows");
+  rowsEl.addEventListener("mousedown", e => {
+    const row = e.target.closest(".row"); if (!row) return;
+    if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
+    const i = Number(row.dataset.i);
+    if (e.shiftKey && S.anchor !== null) S.sel = [Math.min(S.anchor, i), Math.max(S.anchor, i)];
+    else { S.anchor = i; S.sel = [i, i]; S.dragging = true; }
+    paintSel(); updateButtons(); e.preventDefault();
+  });
+  rowsEl.addEventListener("mouseover", e => {
+    if (!S.dragging) return;
+    const row = e.target.closest(".row"); if (!row) return;
+    const i = Number(row.dataset.i);
+    S.sel = [Math.min(S.anchor, i), Math.max(S.anchor, i)]; paintSel(); updateButtons();
+  });
+}
+document.addEventListener("mouseup", () => { S.dragging = false; });
+
+function paintSel() {
+  document.querySelectorAll("#rows .row").forEach(el => {
+    const i = Number(el.dataset.i);
+    el.classList.toggle("sel", !!S.sel && i >= S.sel[0] && i <= S.sel[1]);
+  });
+}
+function updateButtons() { for (const id of ["bStuck", "bFocus", "bClear"]) $(id).disabled = !S.sel; }
+function ensureDay() { return S.labels[S.date] || (S.labels[S.date] = { reviewed: false, intervals: [] }); }
+
+function applyLabel(state) {
+  if (!S.sel) return;
+  const a = S.rows[S.sel[0]].a, b = S.rows[S.sel[1]].b;
+  const day = ensureDay();
+  const out = [];
+  for (const iv of day.intervals) {                     // cut the selection out of everything already marked
+    const s = Date.parse(iv.start), f = Date.parse(iv.end);
+    if (f <= a || s >= b) { out.push(iv); continue; }
+    if (s < a) out.push({ start: new Date(s).toISOString(), end: new Date(a).toISOString(), state: iv.state });
+    if (f > b) out.push({ start: new Date(b).toISOString(), end: new Date(f).toISOString(), state: iv.state });
+  }
+  if (state) out.push({ start: new Date(a).toISOString(), end: new Date(b).toISOString(), state });
+  out.sort((x, y) => Date.parse(x.start) - Date.parse(y.start));
+  const merged = [];                                    // join touching stretches of the same state
+  for (const iv of out) {
+    const last = merged[merged.length - 1];
+    if (last && last.state === iv.state && Date.parse(last.end) >= Date.parse(iv.start)) {
+      if (Date.parse(iv.end) > Date.parse(last.end)) last.end = iv.end;
+    } else merged.push({ ...iv });
+  }
+  day.intervals = merged;
+  save(); setDirty();
+  const keep = S.sel; render(); S.sel = keep; paintSel(); updateButtons();
+}
+
+function refreshDateList() {                            // redraw without losing the day or the selection
+  const keep = S.date, sel = S.sel, anchor = S.anchor;
+  indexDays(); S.date = keep; $("date").value = keep; render();
+  S.sel = sel; S.anchor = anchor; paintSel(); updateButtons();
+}
+function setDirty() { $("savestatus").textContent = "Unsaved changes: download the labels file when you finish."; $("bSave").disabled = false; }
+
+$("bStuck").onclick = () => applyLabel("stuck");
+$("bFocus").onclick = () => applyLabel("focused");
+$("bClear").onclick = () => applyLabel(null);
+document.addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+  const k = e.key.toLowerCase();
+  if (k === "s") applyLabel("stuck"); else if (k === "f") applyLabel("focused"); else if (k === "c") applyLabel(null);
+  else if (k === "escape") { S.sel = null; paintSel(); updateButtons(); }
+});
+$("date").onchange = e => { S.date = e.target.value; render(); };
+$("bin").onchange = e => { S.bin = Number(e.target.value); if (S.date) render(); };
+$("hidetitles").onchange = e => document.body.classList.toggle("hide-titles", e.target.checked);
+
+$("file").onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  $("loadstatus").textContent = "Reading…";
+  try {
+    S.buckets = parseExport(await f.text());
+    restore();
+    indexDays();
+    $("bSave").disabled = false;
+    $("loadstatus").innerHTML = `Loaded ${S.buckets.win.length.toLocaleString()} window events over ${Object.keys(S.days).length} days.` +
+      (S.buckets.hasInput ? "" : ` <span class="warn">No typing data (aw-watcher-input) in this export: SAIP can't use these days. See the study instructions.</span>`);
+  } catch (err) { $("loadstatus").innerHTML = `<span class="warn">${esc(err.message)}</span>`; }
+};
+$("prev").onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    const d = JSON.parse(await f.text());
+    if (d.format !== "saip-labels/1") throw new Error("not a labels file from this page");
+    S.labels = d.days || {};
+    if (d.participant && !$("pid").value) $("pid").value = d.participant;
+    save();
+    $("loadstatus").textContent = `Loaded earlier labels for ${Object.keys(S.labels).length} day(s).`;
+    if (S.buckets) refreshDateList();
+  } catch (err) { $("loadstatus").innerHTML = `<span class="warn">${esc(err.message)}</span>`; }
+};
+$("pid").onchange = () => { if (S.buckets) { restore(); refreshDateList(); } };
+
+$("bSave").onclick = () => {
+  const pid = $("pid").value.trim();
+  if (!pid) { $("savestatus").innerHTML = `<span class="warn">Enter your participant code first.</span>`; return; }
+  const days = Object.fromEntries(Object.entries(S.labels).filter(([, d]) => d.intervals.length || d.reviewed));
+  const dates = Object.keys(days);
+  const tz = dates.length ? tzOffsetFor(dates[0]) : -new Date().getTimezoneOffset();
+  const out = { format: "saip-labels/1", participant: pid, tz_offset_min: tz,
+                created: new Date().toISOString(), days };
+  const blob = new Blob([JSON.stringify(out, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = `saip-labels-${pid}.json`; a.click();
+  URL.revokeObjectURL(a.href);
+  const reviewed = dates.filter(d => days[d].reviewed).length;
+  $("savestatus").textContent = `Saved saip-labels-${pid}.json: ${dates.length} day(s), ${reviewed} reviewed.`;
+};
+</script>
+</body>
+</html>

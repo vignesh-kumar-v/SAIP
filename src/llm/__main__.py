@@ -16,7 +16,7 @@ from .client import LLMError, OpenAIChatClient
 from .config import load_settings, user_config_dir
 from .gate import decide, threshold
 from .prompts import VARIANTS
-from .replay import DEV_USERS, TEST_USERS, MockClient, RowWriter, fit_temps, read_rows, report, run_replay
+from .replay import DEV_USERS, FRESH_USERS, REAL_USERS, TEST_USERS, MockClient, RowWriter, fit_temps, read_rows, report, run_replay
 
 
 def cmd_replay(a) -> int:
@@ -25,10 +25,11 @@ def cmd_replay(a) -> int:
         settings = replace(settings, llm=replace(settings.llm, prompt=a.prompt))
     if a.titles:
         settings = replace(settings, llm=replace(settings.llm, include_titles=True))
-    users = {"dev": DEV_USERS, "test": TEST_USERS, "all": range(1, 21)}[a.split]
+    users = {"dev": DEV_USERS, "test": TEST_USERS, "fresh": FRESH_USERS, "real": REAL_USERS,
+             "all": range(1, 21)}[a.split]
     cal_path = Path(a.calibration) if a.calibration else user_config_dir() / "calibration.json"
-    if a.fit and a.split == "test":
-        print("refusing to fit a calibration on the test people; use --split dev", file=sys.stderr)
+    if a.fit and a.split in ("test", "fresh", "real"):
+        print(f"refusing to fit a calibration on the {a.split} people; use --split dev", file=sys.stderr)
         return 2
     temps = load_temperatures(cal_path)
     out = Path(a.out) if a.out else None
@@ -93,9 +94,9 @@ def cmd_fit(a) -> int:
     except OSError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
-    test = sorted({r.user for r in rows} & set(TEST_USERS))
+    test = sorted({r.user for r in rows} & (set(TEST_USERS) | set(FRESH_USERS) | set(REAL_USERS)))
     if test:
-        print(f"refusing to fit on rows from the test people (users {test}); fit on a --split dev run",
+        print(f"refusing to fit on rows from the test, fresh or real people (users {test}); fit on a --split dev run",
               file=sys.stderr)
         return 2
     if a.triggered_only:
@@ -127,13 +128,15 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("replay", help="replay synthetic days through the probes and the gate")
     r.add_argument("--data", default="data/synthetic")
-    r.add_argument("--split", choices=["dev", "test", "all"], default="dev")
+    r.add_argument("--split", choices=["dev", "test", "fresh", "real", "all"], default="dev",
+                   help="fresh = people 21 to 30 (generate with --users 30); real = imported real days (use with "
+                        "--data data/real); neither is ever used for fitting")
     r.add_argument("--stride", type=float, default=120.0, help="seconds between sampled ticks")
     r.add_argument("--max-assess", type=int, default=200, help="cap on assessments (each is 2-3 LLM calls)")
     r.add_argument("--no-hooks", action="store_true", help="window, input and AFK only")
     r.add_argument("--fit", action="store_true", help="fit and save a calibration (dev people only)")
-    r.add_argument("--method", choices=["temperature", "platt"], default="temperature",
-                   help="with --fit: temperature (scale only) or platt (scale and shift)")
+    r.add_argument("--method", choices=["temperature", "platt", "fused"], default="temperature",
+                   help="with --fit: temperature (scale only), platt (scale and shift), fused (platt + stuck score)")
     r.add_argument("--prompt", choices=VARIANTS, help="prompt set to use instead of [llm] prompt in private.toml")
     r.add_argument("--titles", action="store_true",
                    help="show the model window titles (synthetic data only; the live app follows include_titles)")
@@ -149,7 +152,8 @@ def main(argv=None) -> int:
     f = sub.add_parser("fit", help="fit a calibration from saved rows (no model needed)")
     f.add_argument("rows", help="rows saved by `replay --split dev --out`")
     f.add_argument("--out", required=True, help="where to save the calibration")
-    f.add_argument("--method", choices=["temperature", "platt"], default="platt")
+    f.add_argument("--method", choices=["temperature", "platt", "fused"], default="platt",
+                   help="fused: the model's answer and the classifier's stuck score in one calibration")
     f.add_argument("--triggered-only", action="store_true",
                    help="only ticks past the classifier's trigger (SAIP's calibration)")
     f.set_defaults(fn=cmd_fit)

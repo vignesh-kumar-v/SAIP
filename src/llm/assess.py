@@ -25,8 +25,8 @@ def assess(client: ChatClient, settings: Settings, temps: dict, context: str, st
     v = cfg.prompt
     p_need_raw = probe(client, prompts.need_messages(context, v))
     p_accept_raw = probe(client, prompts.accept_messages(context, v))
-    p_need = apply(p_need_raw, temps, "need", g.eps)
-    p_accept = apply(p_accept_raw, temps, "accept", g.eps)
+    p_need = apply(p_need_raw, temps, "need", g.eps, s=stuck_score)
+    p_accept = apply(p_accept_raw, temps, "accept", g.eps, s=stuck_score)
     calls, resampled = 2, False
     tau = threshold(stuck_score, p_need, g)
     if abs(p_accept - tau) <= g.delta:
